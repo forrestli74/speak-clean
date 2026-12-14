@@ -80,11 +80,13 @@ final class RecordingCoordinator {
 
     init() {
         self.controller = AppController(check: {
-            // Read the user-configured model on the main actor at each
-            // check time, so `defaults write local.speakclean cleanupModel …`
-            // takes effect on the next Reset.
-            let model = await MainActor.run { AppConfig.cleanupModel }
-            return await runAvailabilityChecks(cleanupModel: model)
+            // Read the user-configured model and optional API key on the main
+            // actor at each check time, so Settings or `defaults write` changes
+            // take effect on the next Reset.
+            let (model, apiKey) = await MainActor.run {
+                (AppConfig.cleanupModel, AppConfig.apiKey)
+            }
+            return await runAvailabilityChecks(cleanupModel: model, apiKey: apiKey)
         })
         // Self-bootstrap. `SwiftUI Scene` has no `.task` modifier, and
         // `MenuBarExtra`'s content closure only renders when the menu is
@@ -234,7 +236,8 @@ final class RecordingCoordinator {
                 let cleaned = try await TextCleaner.clean(
                     raw,
                     dictionary: AppConfig.loadDictionary(),
-                    model: AppConfig.cleanupModel
+                    model: AppConfig.cleanupModel,
+                    apiKey: AppConfig.apiKey
                 )
                 let t2 = CFAbsoluteTimeGetCurrent()
                 print("[cleaned] \(cleaned.isEmpty ? "(empty)" : cleaned) — clean=\(Self.ms(t2 - t1))ms total=\(Self.ms(t2 - t0))ms")

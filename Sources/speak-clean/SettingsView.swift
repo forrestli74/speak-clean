@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// Minimal Settings pane: a `Form` with two text fields and a
-/// "Reset to Defaults" button. Each field commits on Return or
-/// loss of focus (no Save button). Invalid shortcut input keeps
-/// its red-border state and does not persist; the previously
-/// installed shortcut keeps working. Model changes trigger a full
-/// availability re-check via `AppController.reset()`.
+/// Minimal Settings pane: a `Form` with Shortcut, DeepSeek Model, and an
+/// optional API Key override field, plus a "Reset to Defaults" button.
+/// Each field commits on Return, loss of focus, or app resign active (no
+/// Save button). Invalid shortcut input keeps its red-border state and
+/// does not persist; the previously installed shortcut keeps working.
+/// Model and API key changes trigger an availability re-check via
+/// `AppController.reset()`.
 ///
 /// The view is instantiated inside the `Settings { ... }` scene in
 /// `SpeakCleanApp.body` and receives the shared `RecordingCoordinator`
@@ -14,14 +15,16 @@ import SwiftUI
 struct SettingsView: View {
     /// The app's single coordinator. Used to reinstall the hotkey
     /// monitor after a shortcut change and to trigger an availability
-    /// re-check after a model change. Not observed — the view does
-    /// not render from coordinator state.
+    /// re-check after a model or API key change. Not observed — the view
+    /// does not render from coordinator state.
     let coordinator: RecordingCoordinator
 
     @State private var shortcutText: String = AppConfig.shortcut
     @State private var modelText: String = AppConfig.cleanupModel
+    @State private var apiKeyText: String = AppConfig.apiKey
     @FocusState private var shortcutFocused: Bool
     @FocusState private var modelFocused: Bool
+    @FocusState private var apiKeyFocused: Bool
 
     /// Parse-based validity. `nil` means the user hasn't typed a
     /// recognizable shortcut yet; we show a red border and do not
@@ -57,16 +60,25 @@ struct SettingsView: View {
                     if wasFocused && !isFocused { commitModel() }
                 }
 
+            SecureField("API Key", text: $apiKeyText, prompt: Text("Optional — uses ~/.env DEEPSEEK_API_KEY"))
+                .textFieldStyle(.roundedBorder)
+                .focused($apiKeyFocused)
+                .onSubmit { commitAPIKey() }
+                .onChange(of: apiKeyFocused) { wasFocused, isFocused in
+                    if wasFocused && !isFocused { commitAPIKey() }
+                }
+
             HStack {
                 Spacer()
                 Button("Reset to Defaults") { resetToDefaults() }
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 440)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             commitShortcut()
             commitModel()
+            commitAPIKey()
         }
     }
 
@@ -91,11 +103,21 @@ struct SettingsView: View {
         Task { await coordinator.reset() }
     }
 
+    private func commitAPIKey() {
+        let trimmed = apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != AppConfig.apiKey else { return }
+        AppConfig.apiKey = trimmed
+        apiKeyText = trimmed
+        Task { await coordinator.reset() }
+    }
+
     private func resetToDefaults() {
         AppConfig.shortcut = AppConfig.defaultShortcut
         AppConfig.cleanupModel = AppConfig.defaultCleanupModel
+        AppConfig.apiKey = ""
         shortcutText = AppConfig.defaultShortcut
         modelText = AppConfig.defaultCleanupModel
+        apiKeyText = ""
         coordinator.reinstallHotkey()
         Task { await coordinator.reset() }
     }

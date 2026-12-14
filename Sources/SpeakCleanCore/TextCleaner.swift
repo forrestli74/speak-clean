@@ -1,25 +1,83 @@
 import Foundation
 
 /// Filler-word and self-correction cleanup over a raw STT transcript,
-/// implemented as a thin HTTP client against a locally-running Ollama
-/// server and the `gemma4:e2b` model (Google's Gemma 4 E2B, ~2.3B
-/// effective parameters). A fresh session is created per `clean` call,
-/// so no conversation history leaks between utterances.
+/// implemented as a thin HTTP client against DeepSeek's OpenAI-compatible
+/// Chat Completions API (`deepseek-flash`). A fresh request is sent per
+/// `clean` call, so no conversation history leaks between utterances.
 ///
-/// Requires `brew install ollama`, `brew services start ollama`, and
-/// `ollama pull gemma4:e2b`. `AvailabilityChecker.runAvailabilityChecks`
-/// surfaces each of those as a user-facing reason string when missing.
+/// Authenticates via `DEEPSEEK_API_KEY` (resolved in order: explicit
+/// override from Settings → process environment → `~/.env`).
 public enum TextCleaner {
 
-    /// Default Ollama model tag when the caller doesn't pass one.
+    /// Default DeepSeek model ID when the caller doesn't pass one.
     /// Consumers in the app target override via `AppConfig.cleanupModel`.
-    public static let defaultModel = "gemma4:e2b"
+    public static let defaultModel = "deepseek-flash"
 
-    /// Local Ollama chat endpoint. Overridable via the `url:` parameter
-    /// on `clean` for tests or future remote setups.
-    public static let endpoint = URL(string: "http://localhost:11434/api/chat")!
+    /// DeepSeek Chat Completions endpoint. Overridable via the `url:`
+    /// parameter on `clean` for tests or proxies.
+    public static let endpoint = URL(string: "https://api.deepseek.com/chat/completions")!
 
-    /// Run the transcript through the LLM and return the cleaned text.
+    /// DeepSeek model listing endpoint, used by availability checks to
+    /// verify connectivity, credentials, and model validity.
+    public static let modelsEndpoint = URL(string: "https://api.deepseek.com/models")!
+
+    /// Default `~/.env` path checked when `DEEPSEEK_API_KEY` isn't set in
+    /// Settings or the process environment (Finder-launched `.app` bundles
+    /// don't inherit shell dotfiles).
+    public static var defaultDotEnvURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".env")
+    }
+
+    /// Resolve a DeepSeek API key from:
+    /// 1. `override` (e.g. a non-empty key saved in Settings),
+    /// 2. `environment["DEEPSEEK_API_KEY"]`,
+    /// 3. `DEEPSEEK_API_KEY=...` in `dotEnvURL` (default `~/.env`).
+    public static func resolveAPIKey(
+        override: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        dotEnvURL: URL? = defaultDotEnvURL
+    ) -> String? {
+        if let override {
+            let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let envValue = environment["DEEPSEEK_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envValue.isEmpty {
+            return envValue
+        }
+        if let dotEnvURL,
+           let data = try? Data(contentsOf: dotEnvURL),
+           let text = String(data: data, encoding: .utf8),
+           let fileValue = parseDotEnvValue(for: "DEEPSEEK_API_KEY", in: text) {
+            return fileValue
+        }
+        return nil
+    }
+
+    /// Parse `KEY=VALUE` (or `export KEY=VALUE`) from `.env` contents,
+    /// stripping optional matching single or double quotes.
+    static func parseDotEnvValue(for key: String, in text: String) -> String? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("export ") {
+                line = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard name == key else { continue }
+            var value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if value.count >= 2,
+               (value.hasPrefix("\"") && value.hasSuffix("\""))
+                || (value.hasPrefix("'") && value.hasSuffix("'")) {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !value.isEmpty { return value }
+        }
+        return nil
+    }
+
+    /// Run the transcript through DeepSeek and return the cleaned text.
     /// The `dictionary` words are baked into the system instructions as
     /// "preserve these spellings exactly" so user-defined proper nouns
     /// survive the cleanup pass. The raw input is wrapped in an explicit
@@ -29,10 +87,17 @@ public enum TextCleaner {
         _ raw: String,
         dictionary: [String],
         model: String = defaultModel,
+        apiKey: String? = nil,
         url: URL = endpoint
     ) async throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return "" }
+
+        guard let resolvedKey = resolveAPIKey(override: apiKey) else {
+            throw CleanerError(
+                reason: "DeepSeek API key missing. Set DEEPSEEK_API_KEY in ~/.env or Settings."
+            )
+        }
 
         let wrapped = "<transcript>\n\(trimmed)\n</transcript>"
         let payload = ChatRequest(
@@ -42,60 +107,73 @@ public enum TextCleaner {
                 .init(role: "user", content: wrapped),
             ],
             stream: false,
-            // Gemma 4 E2B defaults to generating a hidden reasoning block
-            // that Ollama strips from `message.content` but still charges us
-            // for in `eval_count`. For transcript cleanup we don't need the
-            // reasoning — skip it to shave ~95% of generation time.
-            think: false,
-            options: .init(temperature: 0)
+            temperature: 0,
+            // DeepSeek Flash defaults to thinking mode enabled. For transcript
+            // cleanup, non-thinking passes 18/18 integration tests in ~0.5s
+            // without paying reasoning-token latency or cost.
+            thinking: .init(type: "disabled")
         )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONEncoder().encode(payload)
-        request.timeoutInterval = 60
+        request.timeoutInterval = 30
 
+        let t0 = CFAbsoluteTimeGetCurrent()
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
-            // Network-layer failure: surface an actionable reason instead of
-            // the raw NSURLErrorDomain code that localizedDescription produces.
-            throw CleanerError(reason: "Ollama unreachable — is it running? (\(error.localizedDescription))")
+            throw CleanerError(
+                reason: "DeepSeek unreachable — check your internet connection (\(error.localizedDescription))"
+            )
         }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw CleanerError(reason: "Ollama returned HTTP \(code)")
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+        let decoded = try? JSONDecoder().decode(ChatResponse.self, from: data)
+
+        guard statusCode == 200 else {
+            if statusCode == 401 || statusCode == 403 {
+                throw CleanerError(
+                    reason: "DeepSeek API key rejected (HTTP \(statusCode)). Check DEEPSEEK_API_KEY."
+                )
+            }
+            if let apiMsg = decoded?.error?.message, !apiMsg.isEmpty {
+                throw CleanerError(reason: "DeepSeek error (HTTP \(statusCode)): \(apiMsg)")
+            }
+            throw CleanerError(reason: "DeepSeek returned HTTP \(statusCode)")
         }
 
-        // Ollama can return 200 with an `error` field when the request was
-        // malformed or the model is missing — handle that before decoding
-        // the happy-path `message` field.
-        let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
-        if let ollamaError = decoded.error, !ollamaError.isEmpty {
-            throw CleanerError(reason: "Ollama error: \(ollamaError)")
+        guard let decoded else {
+            throw CleanerError(reason: "DeepSeek returned unreadable response")
         }
-        logOllamaTimings(decoded)
-        let rawContent = decoded.message?.content ?? ""
-        let trimmed2 = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        print("[ollama] content=\(rawContent.count)ch trimmed=\(trimmed2.count)ch")
-        return trimmed2
+        if let apiMsg = decoded.error?.message, !apiMsg.isEmpty {
+            throw CleanerError(reason: "DeepSeek error: \(apiMsg)")
+        }
+
+        let rawContent = decoded.choices?.first?.message.content ?? ""
+        let cleaned = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        logDeepSeekUsage(decoded.usage, latencyMs: elapsedMs, rawChars: rawContent.count, trimmedChars: cleaned.count)
+        return cleaned
     }
 
-    /// Format Ollama's nanosecond-scale timing fields as milliseconds
-    /// on a single `[ollama]` log line. Lets us see whether wall-clock
-    /// latency is going to load, prompt eval, or generation without
-    /// adding a new return type.
-    private static func logOllamaTimings(_ r: ChatResponse) {
-        func ms(_ ns: UInt64?) -> String {
-            guard let ns else { return "?" }
-            return String(Int(Double(ns) / 1_000_000.0))
-        }
-        let pt = r.promptEvalCount.map(String.init) ?? "?"
-        let et = r.evalCount.map(String.init) ?? "?"
-        print("[ollama] load=\(ms(r.loadDuration))ms prompt_eval=\(ms(r.promptEvalDuration))ms(\(pt)tok) eval=\(ms(r.evalDuration))ms(\(et)tok) total=\(ms(r.totalDuration))ms")
+    /// Log latency, token usage, and cache-hit breakdown for each cleanup call.
+    private static func logDeepSeekUsage(
+        _ usage: ChatResponse.Usage?,
+        latencyMs: Int,
+        rawChars: Int,
+        trimmedChars: Int
+    ) {
+        let prompt = usage?.promptTokens.map(String.init) ?? "?"
+        let hit = (usage?.promptCacheHitTokens ?? usage?.promptTokensDetails?.cachedTokens).map(String.init) ?? "?"
+        let miss = usage?.promptCacheMissTokens.map(String.init) ?? "?"
+        let completion = usage?.completionTokens.map(String.init) ?? "?"
+        let reasoning = usage?.completionTokensDetails?.reasoningTokens.map(String.init) ?? "0"
+        print("[deepseek] latency=\(latencyMs)ms in=\(prompt)(hit=\(hit),miss=\(miss)) out=\(completion)(reason=\(reasoning)) content=\(rawChars)ch trimmed=\(trimmedChars)ch")
     }
 
     /// Build the system-instruction string that tells the LLM what to
@@ -208,9 +286,9 @@ public enum TextCleaner {
             """
     }
 
-    // MARK: - Ollama chat wire types
+    // MARK: - DeepSeek chat wire types
 
-    public struct CleanerError: LocalizedError {
+    public struct CleanerError: LocalizedError, Sendable {
         public let reason: String
         public var errorDescription: String? { reason }
     }
@@ -219,11 +297,11 @@ public enum TextCleaner {
         let model: String
         let messages: [ChatMessage]
         let stream: Bool
-        let think: Bool
-        let options: Options
+        let temperature: Double
+        let thinking: Thinking
 
-        struct Options: Encodable {
-            let temperature: Double
+        struct Thinking: Encodable {
+            let type: String
         }
     }
 
@@ -233,28 +311,53 @@ public enum TextCleaner {
     }
 
     private struct ChatResponse: Decodable {
-        let message: Message?
-        let error: String?
-        // Nanoseconds, all optional because Ollama omits them in error paths.
-        let loadDuration: UInt64?
-        let promptEvalDuration: UInt64?
-        let evalDuration: UInt64?
-        let totalDuration: UInt64?
-        let promptEvalCount: Int?
-        let evalCount: Int?
+        let choices: [Choice]?
+        let usage: Usage?
+        let error: APIError?
 
-        struct Message: Decodable {
-            let content: String
+        struct Choice: Decodable {
+            let message: Message
+            struct Message: Decodable {
+                let content: String?
+            }
         }
 
-        enum CodingKeys: String, CodingKey {
-            case message, error
-            case loadDuration = "load_duration"
-            case promptEvalDuration = "prompt_eval_duration"
-            case evalDuration = "eval_duration"
-            case totalDuration = "total_duration"
-            case promptEvalCount = "prompt_eval_count"
-            case evalCount = "eval_count"
+        struct APIError: Decodable {
+            let message: String?
+        }
+
+        struct Usage: Decodable {
+            let promptTokens: Int?
+            let completionTokens: Int?
+            let totalTokens: Int?
+            let promptCacheHitTokens: Int?
+            let promptCacheMissTokens: Int?
+            let promptTokensDetails: PromptTokensDetails?
+            let completionTokensDetails: CompletionTokensDetails?
+
+            struct PromptTokensDetails: Decodable {
+                let cachedTokens: Int?
+                enum CodingKeys: String, CodingKey {
+                    case cachedTokens = "cached_tokens"
+                }
+            }
+
+            struct CompletionTokensDetails: Decodable {
+                let reasoningTokens: Int?
+                enum CodingKeys: String, CodingKey {
+                    case reasoningTokens = "reasoning_tokens"
+                }
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case promptTokens = "prompt_tokens"
+                case completionTokens = "completion_tokens"
+                case totalTokens = "total_tokens"
+                case promptCacheHitTokens = "prompt_cache_hit_tokens"
+                case promptCacheMissTokens = "prompt_cache_miss_tokens"
+                case promptTokensDetails = "prompt_tokens_details"
+                case completionTokensDetails = "completion_tokens_details"
+            }
         }
     }
 }

@@ -1,13 +1,15 @@
 import AppKit
+import SpeakCleanCore
 
 /// App-wide user configuration, split across two backing stores:
-/// UserDefaults for simple preferences (shortcut) and a plain text file
-/// in `Application Support` for the custom dictionary. Caseless enum so
-/// everything is module-scoped; no instances.
+/// UserDefaults for simple preferences (shortcut, DeepSeek model, optional
+/// API key override) and a plain text file in `Application Support` for
+/// the custom dictionary. Caseless enum so everything is module-scoped; no
+/// instances.
 @MainActor
 enum AppConfig {
-    /// UserDefaults suite name; also doubles as the app's bundle
-    /// identifier when editing the plist via `defaults write`.
+    /// UserDefaults suite name; also doubles as the plist domain
+    /// when editing preferences via `defaults write`.
     static let suiteName = "local.speakclean"
 
     /// Registered default for the global recording shortcut.
@@ -15,8 +17,18 @@ enum AppConfig {
     /// "Reset to Defaults" button in the Settings view.
     static let defaultShortcut = "option+space"
 
-    /// Registered default for the Ollama cleanup model tag.
-    static let defaultCleanupModel = "gemma4:e2b"
+    /// Registered default for the DeepSeek cleanup model ID.
+    static let defaultCleanupModel = TextCleaner.defaultModel
+
+    /// UserDefaults key for the DeepSeek model ID. Intentionally distinct
+    /// from the legacy Ollama `"cleanupModel"` key so existing plists with
+    /// `"gemma4:e2b"` don't break on upgrade.
+    private static let modelKey = "deepseekModel"
+
+    /// UserDefaults key for an optional DeepSeek API key override.
+    /// When empty, `TextCleaner.resolveAPIKey` falls back to
+    /// `DEEPSEEK_API_KEY` in the process environment or `~/.env`.
+    private static let apiKeyKey = "deepseekApiKey"
 
     /// The configured UserDefaults with registered defaults for any
     /// missing keys. Force-unwrapped because `suiteName` is a valid
@@ -25,7 +37,8 @@ enum AppConfig {
         let d = UserDefaults(suiteName: suiteName)!
         d.register(defaults: [
             "shortcut": defaultShortcut,
-            "cleanupModel": defaultCleanupModel,
+            modelKey: defaultCleanupModel,
+            apiKeyKey: "",
         ])
         return d
     }()
@@ -43,24 +56,31 @@ enum AppConfig {
 
     // MARK: - Preferences
 
-    /// Global keyboard shortcut, e.g. `"option+space"`. Change with
-    /// `defaults write local.speakclean shortcut "cmd+shift+d"`.
+    /// Global keyboard shortcut, e.g. `"option+space"`. Change from Settings
+    /// or with `defaults write local.speakclean shortcut "cmd+shift+d"`.
     static var shortcut: String {
         get { defaults.string(forKey: "shortcut")! }
         set { defaults.set(newValue, forKey: "shortcut") }
     }
 
-    /// Ollama model tag used for transcript cleanup, e.g. `"gemma4:e2b"`.
-    /// Change with `defaults write local.speakclean cleanupModel "llama3.2:3b"`.
-    /// The app re-checks availability on launch and from the Reset menu
-    /// item, so `ollama pull <model>` is the only other step needed.
-    ///
-    /// Note: the prompt in `TextCleaner.instructions` is hand-tuned against
-    /// Gemma 4 E2B. Other models will still work but may need prompt-example
-    /// tweaks to hit the same pass rate on the integration test suite.
+    /// DeepSeek model ID used for transcript cleanup, e.g. `"deepseek-flash"`.
+    /// Change from Settings or with `defaults write local.speakclean deepseekModel "deepseek-flash"`.
+    /// The app re-checks availability on launch and from the Reset menu item.
     static var cleanupModel: String {
-        get { defaults.string(forKey: "cleanupModel")! }
-        set { defaults.set(newValue, forKey: "cleanupModel") }
+        get { defaults.string(forKey: modelKey)! }
+        set { defaults.set(newValue, forKey: modelKey) }
+    }
+
+    /// Optional DeepSeek API key override stored in UserDefaults.
+    /// Leave empty to use `DEEPSEEK_API_KEY` from the environment or `~/.env`.
+    static var apiKey: String {
+        get { defaults.string(forKey: apiKeyKey) ?? "" }
+        set { defaults.set(newValue, forKey: apiKeyKey) }
+    }
+
+    /// Effective DeepSeek API key (Settings override → env → `~/.env`).
+    static var resolvedAPIKey: String? {
+        TextCleaner.resolveAPIKey(override: apiKey)
     }
 
     /// Parse an arbitrary shortcut string like `"cmd+shift+d"` into an

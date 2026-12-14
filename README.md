@@ -1,6 +1,6 @@
 # SpeakClean
 
-Push-to-talk dictation for macOS. Capture audio, transcribe on-device, clean up filler words with a local LLM, paste into the active app.
+Dictation for macOS. Capture audio, transcribe on-device, clean up filler words with DeepSeek (`deepseek-flash`), paste into the active app.
 
 ## Download
 
@@ -20,23 +20,22 @@ Download the new DMG from the same URL and drag the new `.app` into `/Applicatio
 
 ### Requirements
 
-macOS 26+, Apple Silicon. Ollama (`brew install ollama`) + `ollama pull gemma4:e2b` provides the local cleanup model.
+macOS 26+, Apple Silicon, and a DeepSeek API key (`DEEPSEEK_API_KEY`).
 
 ## How it works
 
-Hold the configured shortcut (default: `option+space`). macOS captures microphone audio and streams it through Apple's on-device `SpeechAnalyzer`. Release the shortcut — the transcript is sent to a local Ollama-served Gemma 4 E2B model for filler-word cleanup, then pasted into whatever app has focus.
+Press the configured shortcut (default: `option+space`) to start recording. macOS captures microphone audio and streams it through Apple's on-device `SpeechAnalyzer`. Press the shortcut again to stop — the raw transcript is sent to DeepSeek (`deepseek-flash`, non-thinking mode) for filler-word, self-correction, punctuation, and list cleanup, then pasted into whatever app has focus.
 
-All speech recognition runs on-device. Cleanup runs locally via Ollama — nothing leaves your machine.
+All speech recognition runs on-device; only the text transcript is sent to DeepSeek for cleanup.
 
 ## Setup
 
-After installing the app (above):
+Provide your DeepSeek API key in any of these ways (checked in order):
 
-    brew install ollama
-    brew services start ollama
-    ollama pull gemma4:e2b   # ~7 GB download, one time
+1. Open the menu-bar icon → **Settings…** and paste it into **API Key**, or
+2. Set `DEEPSEEK_API_KEY=sk-...` in your `~/.env` file (or environment).
 
-The menu-bar icon shows readiness. Click it for Settings (change shortcut or Ollama model) and a Reset action if something needs re-checking.
+The menu-bar icon shows readiness. Click it for Settings (change shortcut, DeepSeek model, or API key) and a Reset action if something needs re-checking.
 
 ## Development
 

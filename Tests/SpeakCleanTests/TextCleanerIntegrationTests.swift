@@ -2,10 +2,11 @@ import Foundation
 import Testing
 @testable import SpeakCleanCore
 
-/// Integration tests for `TextCleaner.clean` that actually invoke the
-/// local Ollama server and the configured Gemma model. Tests silently
-/// skip when Ollama isn't reachable, so the suite stays green on CI
-/// and headless machines.
+/// Integration tests for `TextCleaner.clean` that invoke the DeepSeek
+/// Chat Completions API (`deepseek-flash`, thinking disabled). Tests
+/// silently skip when no `DEEPSEEK_API_KEY` is configured in the
+/// environment or `~/.env`, so the suite stays green on CI and headless
+/// machines.
 ///
 /// Assertions are fuzzy (contains / does-not-contain) because LLM
 /// output is non-deterministic. The goal is to detect regressions
@@ -13,13 +14,10 @@ import Testing
 @Suite("TextCleaner.clean (LLM integration)")
 struct TextCleanerIntegrationTests {
 
-    /// Returns true (and skips the test body) when Ollama isn't
-    /// reachable or the configured model isn't pulled. Checks once per
-    /// test; hot path because Ollama is usually local and fast.
-    private func skipIfUnavailable() async -> Bool {
-        var req = URLRequest(url: URL(string: "http://localhost:11434/api/tags")!)
-        req.timeoutInterval = 2
-        return (try? await URLSession.shared.data(for: req)) == nil
+    /// Returns true (and skips the test body) when no DeepSeek API key
+    /// is available in the environment or `~/.env`.
+    private func skipIfUnavailable() -> Bool {
+        TextCleaner.resolveAPIKey() == nil
     }
 
     /// True if the trimmed line begins with any list-item marker:
@@ -40,14 +38,14 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func removesFillerUm() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean("um hello world", dictionary: [])
         #expect(!result.lowercased().contains("um "))
         #expect(result.lowercased().contains("hello world"))
     }
 
     @Test func actuallyMarksSelfCorrection() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "I want tea actually I want coffee",
             dictionary: []
@@ -57,7 +55,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func preservesPlainSentence() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "The quick brown fox jumps over the lazy dog.",
             dictionary: []
@@ -67,7 +65,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func doesNotAnswerQuestion() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean("What time is it", dictionary: [])
         let lower = result.lowercased()
         #expect(lower.contains("what time is it"))
@@ -76,7 +74,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func doesNotAnswerGreeting() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "How are you doing actually how are they doing",
             dictionary: []
@@ -88,7 +86,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func removesMultipleFillers() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "um hey uh can you you know help me out",
             dictionary: []
@@ -102,7 +100,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func preservesDictionaryWord() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "say hi to Jiaqi please",
             dictionary: ["Jiaqi"]
@@ -111,13 +109,13 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func emptyInputReturnsEmpty() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean("   ", dictionary: [])
         #expect(result == "")
     }
 
     @Test func stepMarkersProduceList() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "I want to build a recipe step 1 mix the flour step 2 add eggs step 3 bake",
             dictionary: []
@@ -134,7 +132,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func revisingAStepViaActuallyReplacesIt() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "step 1 mix the flour step 2 add eggs actually step 1 is preheat the oven",
             dictionary: []
@@ -151,7 +149,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func numberMarkersProduceList() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "here are my goals number 1 save money number 2 learn guitar number 3 travel more",
             dictionary: []
@@ -168,7 +166,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func removesStutterRepetition() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "I I I think we should leave now",
             dictionary: []
@@ -179,7 +177,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func removesWordRepetition() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "the the the problem is that we ran out of time",
             dictionary: []
@@ -191,7 +189,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func convertsSpokenPunctuation() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "hello comma how are you today question mark",
             dictionary: []
@@ -204,7 +202,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func newParagraphStartsNewBlock() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "first sentence new paragraph second sentence",
             dictionary: []
@@ -218,7 +216,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func convertsSpokenNumberToDigits() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "I have twenty three unread emails",
             dictionary: []
@@ -230,7 +228,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func explicitBulletRequestProducesList() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "as bullet points buy groceries go to the bank pick up the kids",
             dictionary: []
@@ -244,7 +242,7 @@ struct TextCleanerIntegrationTests {
     }
 
     @Test func proseWithoutListTriggerStaysProse() async throws {
-        if await skipIfUnavailable() { return }
+        if skipIfUnavailable() { return }
         let result = try await TextCleaner.clean(
             "I went to work and then had lunch before coming home",
             dictionary: []

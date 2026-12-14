@@ -8,8 +8,8 @@ import SpeakCleanCore
 /// Runs checks in fixed order; the first one that fails short-circuits
 /// with a user-facing `reason`:
 ///
-/// 1. Ollama reachable at `localhost:11434` — HTTP GET to `/api/tags`.
-/// 2. The configured cleanup model is pulled.
+/// 1. DeepSeek API key available (Settings override, `DEEPSEEK_API_KEY` env, or `~/.env`).
+/// 2. DeepSeek API reachable, key accepted, and configured model present in `/models`.
 /// 3. `AVCaptureDevice.requestAccess(for: .audio)` — microphone
 ///    permission (prompts the user on first run).
 /// 4. `DictationTranscriber.supportedLocale(equivalentTo:)` — whether
@@ -19,20 +19,24 @@ import SpeakCleanCore
 ///    the first run on a fresh OS install).
 ///
 /// Returns `.ready` only if all checks pass. Called on launch and from
-/// the "Reset" menu action. `cleanupModel` should be the value of
-/// `AppConfig.cleanupModel` at check time, passed in so this function
-/// stays off the main actor.
-func runAvailabilityChecks(cleanupModel: String) async -> AppController.State {
-    // 1. + 2. Ollama + model
-    switch await ollamaStatus(model: cleanupModel) {
+/// the "Reset" menu action. `cleanupModel` and `apiKey` are passed in so
+/// this function stays off the main actor.
+func runAvailabilityChecks(cleanupModel: String, apiKey: String?) async -> AppController.State {
+    // 1. + 2. DeepSeek credentials + connectivity + model
+    switch await deepSeekStatus(model: cleanupModel, apiKey: apiKey) {
     case .ok:
         break
+    case .missingKey:
+        return .notReady(reason: "DeepSeek API key missing. Add DEEPSEEK_API_KEY to ~/.env or Settings.")
+    case .unauthorized:
+        return .notReady(reason: "DeepSeek API key rejected. Check DEEPSEEK_API_KEY in ~/.env or Settings.")
     case .unreachable:
-        return .notReady(reason: "Ollama isn't running. Run: brew services start ollama")
-    case .missingModel:
-        return .notReady(reason: "Model isn't installed. Run: ollama pull \(cleanupModel)")
+        return .notReady(reason: "DeepSeek API unreachable. Check your internet connection.")
+    case .missingModel(let available):
+        let hint = available.isEmpty ? "" : " Available: \(available.joined(separator: ", "))"
+        return .notReady(reason: "DeepSeek model '\(cleanupModel)' not found.\(hint)")
     case .error(let reason):
-        return .notReady(reason: "Ollama check failed: \(reason)")
+        return .notReady(reason: "DeepSeek check failed: \(reason)")
     }
 
     // 3. Microphone permission
@@ -64,46 +68,67 @@ func runAvailabilityChecks(cleanupModel: String) async -> AppController.State {
     return .ready
 }
 
-// MARK: - Ollama probe
+// MARK: - DeepSeek probe
 
-/// Outcome of probing the local Ollama server.
-enum OllamaStatus {
-    /// Server responded and the configured model is in the pulled list.
+/// Outcome of probing DeepSeek's `/models` endpoint.
+enum DeepSeekStatus {
+    /// API responded, credentials were accepted, and the configured model exists.
     case ok
-    /// Server didn't answer (not installed, not running, or wrong port).
+    /// No API key found in Settings, environment, or `~/.env`.
+    case missingKey
+    /// API rejected the key (HTTP 401/403).
+    case unauthorized
+    /// Network-layer error (offline, DNS failure, timeout).
     case unreachable
-    /// Server answered but the configured model isn't pulled.
-    case missingModel
-    /// Server answered but returned unexpected data.
+    /// API responded with models, but the configured model ID wasn't listed.
+    case missingModel(available: [String])
+    /// API returned an unexpected HTTP status or unparseable body.
     case error(reason: String)
 }
 
-/// Hits Ollama's `/api/tags` endpoint and verifies the given model tag
-/// appears in the listed tags. Used only by `runAvailabilityChecks`.
-func ollamaStatus(model: String) async -> OllamaStatus {
-    let url = URL(string: "http://localhost:11434/api/tags")!
-    var request = URLRequest(url: url)
-    request.timeoutInterval = 5
+/// Hits DeepSeek's `/models` endpoint to verify credentials, reachability,
+/// and that the configured model ID is available. Used only by
+/// `runAvailabilityChecks`.
+func deepSeekStatus(
+    model: String,
+    apiKey: String?,
+    endpoint: URL = TextCleaner.modelsEndpoint
+) async -> DeepSeekStatus {
+    guard let key = TextCleaner.resolveAPIKey(override: apiKey) else {
+        return .missingKey
+    }
+
+    var request = URLRequest(url: endpoint)
+    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    request.timeoutInterval = 10
 
     let data: Data
+    let response: URLResponse
     do {
-        (data, _) = try await URLSession.shared.data(for: request)
+        (data, response) = try await URLSession.shared.data(for: request)
     } catch {
         return .unreachable
     }
 
-    struct Tags: Decodable {
-        let models: [Entry]
-        struct Entry: Decodable { let name: String }
+    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+    if statusCode == 401 || statusCode == 403 {
+        return .unauthorized
+    }
+    guard statusCode == 200 else {
+        return .error(reason: "HTTP \(statusCode)")
+    }
+
+    struct ModelsResponse: Decodable {
+        let data: [Entry]
+        struct Entry: Decodable { let id: String }
     }
     do {
-        let tags = try JSONDecoder().decode(Tags.self, from: data)
-        let names = tags.models.map(\.name)
-        // Match the configured tag exactly.
-        if names.contains(model) {
+        let listed = try JSONDecoder().decode(ModelsResponse.self, from: data)
+        let ids = listed.data.map(\.id)
+        if ids.contains(model) {
             return .ok
         }
-        return .missingModel
+        return .missingModel(available: ids)
     } catch {
         return .error(reason: error.localizedDescription)
     }
