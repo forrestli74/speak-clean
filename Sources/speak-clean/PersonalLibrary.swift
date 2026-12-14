@@ -30,6 +30,10 @@ enum AppConfig {
     /// `DEEPSEEK_API_KEY` in the process environment or `~/.env`.
     private static let apiKeyKey = "deepseekApiKey"
 
+    /// UserDefaults key for the ordered list of configured shortcuts.
+    /// When unset, `shortcuts` falls back to parsing the legacy `"shortcut"` key.
+    private static let shortcutsKey = "shortcuts"
+
     /// The configured UserDefaults with registered defaults for any
     /// missing keys. Force-unwrapped because `suiteName` is a valid
     /// non-nil identifier.
@@ -56,11 +60,50 @@ enum AppConfig {
 
     // MARK: - Preferences
 
-    /// Global keyboard shortcut, e.g. `"option+space"`. Change from Settings
-    /// or with `defaults write local.speakclean shortcut "cmd+shift+d"`.
+    /// Primary global keyboard shortcut string, e.g. `"option+space"` or `"fn"`.
+    /// Kept in sync with `shortcuts.first` so `defaults write local.speakclean shortcut ...`
+    /// remains compatible.
     static var shortcut: String {
         get { defaults.string(forKey: "shortcut")! }
-        set { defaults.set(newValue, forKey: "shortcut") }
+        set {
+            defaults.set(newValue, forKey: "shortcut")
+            if let parsed = Shortcut.parse(newValue) {
+                var list = shortcuts
+                if list.isEmpty {
+                    list = [parsed]
+                } else {
+                    list[0] = parsed
+                }
+                defaults.set(list.map(\.storageString), forKey: shortcutsKey)
+            }
+        }
+    }
+
+    /// All configured global shortcuts (one or more). Stored under `"shortcuts"`
+    /// in UserDefaults; falls back to the legacy `"shortcut"` key if `"shortcuts"`
+    /// has not been written yet (or if `"shortcut"` was edited externally).
+    static var shortcuts: [Shortcut] {
+        get {
+            if let stored = defaults.stringArray(forKey: shortcutsKey), !stored.isEmpty {
+                let parsed = stored.compactMap { Shortcut.parse($0) }
+                if !parsed.isEmpty { return parsed }
+            }
+            if let legacy = Shortcut.parse(shortcut) {
+                return [legacy]
+            }
+            return [.default]
+        }
+        set {
+            let valid = newValue.isEmpty ? [.default] : newValue
+            defaults.set(valid.map(\.storageString), forKey: shortcutsKey)
+            defaults.set(valid[0].storageString, forKey: "shortcut")
+        }
+    }
+
+    /// Reset shortcuts back to the single registered default (`option+space`).
+    static func resetShortcuts() {
+        defaults.removeObject(forKey: shortcutsKey)
+        defaults.set(defaultShortcut, forKey: "shortcut")
     }
 
     /// DeepSeek model ID used for transcript cleanup, e.g. `"deepseek-flash"`.
@@ -83,55 +126,16 @@ enum AppConfig {
         TextCleaner.resolveAPIKey(override: apiKey)
     }
 
-    /// Parse an arbitrary shortcut string like `"cmd+shift+d"` into an
-    /// `(NSEvent.ModifierFlags, keyCode)` pair. Returns `nil` if the
-    /// string has no modifiers, uses unknown modifier names, or uses an
-    /// unknown key. Case-insensitive; tolerant of whitespace around `+`.
-    ///
-    /// Used by both `parsedShortcut` (on the stored value) and the
-    /// Settings view (on candidate input before persisting).
-    static func parse(_ s: String) -> (modifiers: NSEvent.ModifierFlags, keyCode: UInt16)? {
-        let parts = s.lowercased()
-            .split(separator: "+")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard parts.count >= 2 else { return nil }
-        var modifiers: NSEvent.ModifierFlags = []
-        for part in parts.dropLast() {
-            switch part {
-            case "option", "alt": modifiers.insert(.option)
-            case "command", "cmd": modifiers.insert(.command)
-            case "control", "ctrl": modifiers.insert(.control)
-            case "shift": modifiers.insert(.shift)
-            default: return nil
-            }
-        }
-        guard let keyCode = keyCodeMap[parts.last!] else { return nil }
-        return (modifiers, keyCode)
+    /// Parse an arbitrary shortcut string like `"cmd+shift+d"`, `"fn"`,
+    /// `"fn+left_option"`, or `"mouse4"` into a `Shortcut`.
+    static func parse(_ s: String) -> Shortcut? {
+        Shortcut.parse(s)
     }
 
-    /// Parse `shortcut` (the stored preference) into an
-    /// `(NSEvent.ModifierFlags, keyCode)` pair. Returns `nil` if the
-    /// stored string is malformed — `installHotkey()` treats this as a
-    /// no-op and logs a warning.
-    static var parsedShortcut: (modifiers: NSEvent.ModifierFlags, keyCode: UInt16)? {
+    /// Parse `shortcut` (the stored primary preference) into a `Shortcut`.
+    static var parsedShortcut: Shortcut? {
         parse(shortcut)
     }
-
-    /// macOS virtual-keycode table for `parsedShortcut`. Covers letters,
-    /// digits, function keys, and the common named keys. Anything not
-    /// listed here will cause `parsedShortcut` to return `nil`.
-    private static let keyCodeMap: [String: UInt16] = [
-        "space": 49, "return": 36, "enter": 36, "tab": 48, "escape": 53, "esc": 53,
-        "a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3, "g": 5,
-        "h": 4, "i": 34, "j": 38, "k": 40, "l": 37, "m": 46, "n": 45,
-        "o": 31, "p": 35, "q": 12, "r": 15, "s": 1, "t": 17, "u": 32,
-        "v": 9, "w": 13, "x": 7, "y": 16, "z": 6,
-        "0": 29, "1": 18, "2": 19, "3": 20, "4": 21,
-        "5": 23, "6": 22, "7": 26, "8": 28, "9": 25,
-        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
-        "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-    ]
 
     // MARK: - Dictionary
 

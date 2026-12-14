@@ -1,72 +1,117 @@
+import AppKit
 import SwiftUI
 
-/// Minimal Settings pane: a `Form` with Shortcut, DeepSeek Model, and an
-/// optional API Key override field, plus a "Reset to Defaults" button.
-/// Each field commits on Return, loss of focus, or app resign active (no
-/// Save button). Invalid shortcut input keeps its red-border state and
-/// does not persist; the previously installed shortcut keeps working.
-/// Model and API key changes trigger an availability re-check via
-/// `AppController.reset()`.
+/// Settings pane with press-to-record Dictate shortcuts (supporting single
+/// modifiers like `Fn` or `Left Cmd`, modifier chords like `Fn + Left Option`,
+/// standard combos, function keys, extra mouse buttons, and multiple bindings),
+/// plus DeepSeek Model, optional API Key override, and "Reset to Defaults".
+///
+/// No Save button: shortcuts apply immediately on capture; Model and API Key
+/// commit on Return, loss of focus, or app resign active.
 ///
 /// The view is instantiated inside the `Settings { ... }` scene in
 /// `SpeakCleanApp.body` and receives the shared `RecordingCoordinator`
 /// by reference.
 @MainActor
 struct SettingsView: View {
-    /// The app's single coordinator. Used to reinstall the hotkey
-    /// monitor after a shortcut change and to trigger an availability
-    /// re-check after a model or API key change. Not observed — the view
-    /// does not render from coordinator state.
+    private struct ShortcutSlot: Identifiable, Equatable {
+        let id: UUID
+        var shortcut: Shortcut?
+
+        init(id: UUID = UUID(), shortcut: Shortcut?) {
+            self.id = id
+            self.shortcut = shortcut
+        }
+    }
+
+    /// The app's single coordinator. Used to pause/reinstall hotkey monitors
+    /// during shortcut capture and to trigger an availability re-check after
+    /// a model or API key change.
     let coordinator: RecordingCoordinator
 
-    @State private var shortcutText: String = AppConfig.shortcut
+    @State private var slots: [ShortcutSlot] = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
+    @State private var activeSlotID: UUID?
     @State private var modelText: String = AppConfig.cleanupModel
     @State private var apiKeyText: String = AppConfig.apiKey
-    @FocusState private var shortcutFocused: Bool
     @FocusState private var modelFocused: Bool
     @FocusState private var apiKeyFocused: Bool
 
-    /// Parse-based validity. `nil` means the user hasn't typed a
-    /// recognizable shortcut yet; we show a red border and do not
-    /// persist on commit.
-    private var shortcutIsValid: Bool {
-        AppConfig.parse(shortcutText.trimmingCharacters(in: .whitespaces)) != nil
+    private var savedShortcuts: [Shortcut] {
+        slots.compactMap(\.shortcut)
     }
 
     var body: some View {
-        Form {
-            TextField("Shortcut", text: $shortcutText)
-                .textFieldStyle(.roundedBorder)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(.red, lineWidth: shortcutIsValid ? 0 : 1)
-                )
-                .focused($shortcutFocused)
-                .onSubmit { commitShortcut() }
-                .onChange(of: shortcutFocused) { wasFocused, isFocused in
-                    if wasFocused && !isFocused { commitShortcut() }
+        VStack(alignment: .leading, spacing: 18) {
+            // MARK: Dictate shortcuts (press-to-record)
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Dictate")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Press to start and stop dictation.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-            if !shortcutIsValid {
-                Text("Use e.g. option+space — one or more modifiers plus a known key")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                .frame(width: 170, alignment: .leading)
+                .padding(.top, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(slots) { slot in
+                        let others = slots
+                            .filter { $0.id != slot.id }
+                            .compactMap(\.shortcut)
+                        ShortcutRecorderField(
+                            shortcut: slot.shortcut,
+                            otherShortcuts: others,
+                            isRecording: activeSlotID == slot.id,
+                            canRemove: savedShortcuts.count > 1,
+                            onStartRecording: {
+                                startRecording(slotID: slot.id)
+                            },
+                            onCommit: { captured in
+                                commitShortcut(captured, for: slot.id)
+                            },
+                            onCancel: {
+                                cancelRecording()
+                            },
+                            onRemove: {
+                                removeShortcut(slotID: slot.id)
+                            }
+                        )
+                    }
+
+                    if activeSlotID == nil {
+                        Button("Add another") {
+                            addShortcutSlot()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            TextField("Model", text: $modelText)
-                .textFieldStyle(.roundedBorder)
-                .focused($modelFocused)
-                .onSubmit { commitModel() }
-                .onChange(of: modelFocused) { wasFocused, isFocused in
-                    if wasFocused && !isFocused { commitModel() }
-                }
+            Divider()
 
-            SecureField("API Key", text: $apiKeyText, prompt: Text("Optional — uses ~/.env DEEPSEEK_API_KEY"))
-                .textFieldStyle(.roundedBorder)
-                .focused($apiKeyFocused)
-                .onSubmit { commitAPIKey() }
-                .onChange(of: apiKeyFocused) { wasFocused, isFocused in
-                    if wasFocused && !isFocused { commitAPIKey() }
-                }
+            // MARK: Cleanup settings
+            Form {
+                TextField("Model", text: $modelText)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($modelFocused)
+                    .onSubmit { commitModel() }
+                    .onChange(of: modelFocused) { wasFocused, isFocused in
+                        if isFocused { cancelRecording() }
+                        if wasFocused && !isFocused { commitModel() }
+                    }
+
+                SecureField("API Key", text: $apiKeyText, prompt: Text("Optional — uses ~/.env DEEPSEEK_API_KEY"))
+                    .textFieldStyle(.roundedBorder)
+                    .focused($apiKeyFocused)
+                    .onSubmit { commitAPIKey() }
+                    .onChange(of: apiKeyFocused) { wasFocused, isFocused in
+                        if isFocused { cancelRecording() }
+                        if wasFocused && !isFocused { commitAPIKey() }
+                    }
+            }
 
             HStack {
                 Spacer()
@@ -74,22 +119,88 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 480)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if activeSlotID != nil {
+                cancelRecording()
+            }
+        }
+        .onChange(of: activeSlotID) { _, newValue in
+            coordinator.isCapturingShortcut = (newValue != nil)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            commitShortcut()
+            cancelRecording()
             commitModel()
             commitAPIKey()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            cancelRecording()
+        }
+        .onAppear {
+            if activeSlotID == nil {
+                slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
+            }
+        }
+        .onDisappear {
+            cancelRecording()
+            coordinator.isCapturingShortcut = false
+        }
     }
 
-    private func commitShortcut() {
-        let trimmed = shortcutText.trimmingCharacters(in: .whitespaces)
-        guard trimmed != AppConfig.shortcut else { return }
-        guard AppConfig.parse(trimmed) != nil else { return }
-        AppConfig.shortcut = trimmed
-        shortcutText = trimmed
+    // MARK: - Shortcut actions
+
+    private func startRecording(slotID: UUID) {
+        // Drop any unfinished "Add another" slot before switching focus.
+        slots.removeAll { $0.shortcut == nil && $0.id != slotID }
+        modelFocused = false
+        apiKeyFocused = false
+        activeSlotID = slotID
+    }
+
+    private func addShortcutSlot() {
+        slots.removeAll { $0.shortcut == nil }
+        let newSlot = ShortcutSlot(shortcut: nil)
+        slots.append(newSlot)
+        modelFocused = false
+        apiKeyFocused = false
+        activeSlotID = newSlot.id
+    }
+
+    private func commitShortcut(_ captured: Shortcut, for slotID: UUID) {
+        if let idx = slots.firstIndex(where: { $0.id == slotID }) {
+            slots[idx].shortcut = captured
+        }
+        activeSlotID = nil
+        persistShortcuts()
+    }
+
+    private func cancelRecording() {
+        guard activeSlotID != nil else { return }
+        activeSlotID = nil
+        slots.removeAll { $0.shortcut == nil }
+        if slots.isEmpty {
+            slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
+        }
+    }
+
+    private func removeShortcut(slotID: UUID) {
+        guard savedShortcuts.count > 1 else { return }
+        if activeSlotID == slotID {
+            activeSlotID = nil
+        }
+        slots.removeAll { $0.id == slotID }
+        persistShortcuts()
+    }
+
+    private func persistShortcuts() {
+        let valid = slots.compactMap(\.shortcut)
+        guard !valid.isEmpty else { return }
+        AppConfig.shortcuts = valid
         coordinator.reinstallHotkey()
     }
+
+    // MARK: - Other settings
 
     private func commitModel() {
         let trimmed = modelText.trimmingCharacters(in: .whitespaces)
@@ -112,10 +223,11 @@ struct SettingsView: View {
     }
 
     private func resetToDefaults() {
-        AppConfig.shortcut = AppConfig.defaultShortcut
+        cancelRecording()
+        AppConfig.resetShortcuts()
         AppConfig.cleanupModel = AppConfig.defaultCleanupModel
         AppConfig.apiKey = ""
-        shortcutText = AppConfig.defaultShortcut
+        slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
         modelText = AppConfig.defaultCleanupModel
         apiKeyText = ""
         coordinator.reinstallHotkey()
