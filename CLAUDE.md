@@ -17,6 +17,7 @@ speak-clean is an open-source macOS menu bar app (Apple Silicon, macOS 26+) that
 swift build                           # debug build
 swift build -c release                # release build
 swift run speak-clean                 # run as menu bar app
+scripts/install.sh                    # build, sign ('SpeakClean Dev'), replace /Applications/SpeakClean.app, relaunch
 swift test --skip TextCleanerIntegrationTests   # unit tests (default; skip live DeepSeek calls)
 swift test --filter TextCleanerIntegrationTests # integration tests (only when explicitly requested)
 swift test --filter AppControllerTests
