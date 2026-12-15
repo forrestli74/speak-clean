@@ -83,6 +83,19 @@ final class RecordingCoordinator {
     @ObservationIgnored private var globalMonitor: Any?
     @ObservationIgnored private var localMonitor: Any?
 
+    /// Runtime matcher for all configured shortcuts (keyboard combos,
+    /// modifier-only taps/chords, function keys, and extra mouse buttons).
+    @ObservationIgnored private var shortcutMatcher = ShortcutMatcher(shortcuts: [])
+
+    /// Temporarily suspends hotkey triggering while the user is recording a
+    /// new shortcut in Settings so pressing the current shortcut doesn't
+    /// start dictation mid-capture.
+    @ObservationIgnored var isCapturingShortcut = false {
+        didSet {
+            shortcutMatcher.reset()
+        }
+    }
+
     /// Idempotency flag for `bootstrap()`.
     @ObservationIgnored private var bootstrapped = false
 
@@ -174,26 +187,64 @@ final class RecordingCoordinator {
         installHotkey()
     }
 
-    /// Install global + local `NSEvent` monitors for the configured
-    /// shortcut. The global monitor catches presses when other apps are
-    /// frontmost; the local one catches presses when this app's menu is
-    /// open.
+    /// Install global + local `NSEvent` monitors for all configured
+    /// shortcuts. The global monitor catches presses when other apps are
+    /// frontmost; the local one catches presses when this app's menu or
+    /// Settings window is open.
     private func installHotkey() {
-        guard let s = AppConfig.parsedShortcut else {
-            print("Invalid shortcut: \(AppConfig.shortcut)")
+        let shortcuts = AppConfig.shortcuts
+        guard !shortcuts.isEmpty else {
+            print("No valid shortcuts configured")
             return
         }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.modifierFlags.contains(s.modifiers) && e.keyCode == s.keyCode {
-                self?.toggleRecording()
+        shortcutMatcher = ShortcutMatcher(shortcuts: shortcuts)
+
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown,
+            .flagsChanged,
+            .otherMouseDown,
+            .leftMouseDown,
+            .rightMouseDown,
+        ]
+
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in
+            guard let self, !self.isCapturingShortcut else { return }
+            if self.processHotkeyEvent(e) {
+                self.toggleRecording()
             }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.modifierFlags.contains(s.modifiers) && e.keyCode == s.keyCode {
-                self?.toggleRecording()
-                return nil
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
+            guard let self, !self.isCapturingShortcut else { return e }
+            if self.processHotkeyEvent(e) {
+                self.toggleRecording()
+                if e.type == .keyDown || e.type == .otherMouseDown {
+                    return nil
+                }
             }
             return e
+        }
+    }
+
+    private func processHotkeyEvent(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .keyDown:
+            return shortcutMatcher.handleKeyDown(
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags,
+                isRepeat: event.isARepeat
+            )
+        case .flagsChanged:
+            return shortcutMatcher.handleFlagsChanged(modifierFlags: event.modifierFlags)
+        case .otherMouseDown:
+            return shortcutMatcher.handleOtherMouseDown(
+                buttonNumber: event.buttonNumber,
+                modifierFlags: event.modifierFlags
+            )
+        case .leftMouseDown, .rightMouseDown:
+            shortcutMatcher.handlePrimaryOrSecondaryMouseDown(modifierFlags: event.modifierFlags)
+            return false
+        default:
+            return false
         }
     }
 
