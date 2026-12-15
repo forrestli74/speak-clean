@@ -71,6 +71,10 @@ enum AppConfig {
     /// for per-recording debug artifact folders when `debugMode` is enabled.
     static let debugDir: URL = appSupportDir.appendingPathComponent("Debug", isDirectory: true)
 
+    /// `~/Library/Application Support/SpeakClean/history.json` — persisted
+    /// transcription history for the past 7 days.
+    static let historyURL: URL = appSupportDir.appendingPathComponent("history.json")
+
     // MARK: - Preferences
 
     /// Primary global keyboard shortcut string, e.g. `"option+space"` or `"fn"`.

@@ -1,21 +1,30 @@
 import AppKit
+import SpeakCleanCore
 import SwiftUI
 
-/// Settings pane with press-to-record Dictate shortcuts (supporting single
-/// modifiers like `Fn` or `Left Cmd`, modifier chords like `Fn + Left Option`,
-/// standard combos, function keys, extra mouse buttons, and multiple bindings),
-/// plus DeepSeek Model, optional API Key override, Debug Mode toggle,
-/// "Open Debug Folder…", and "Reset to Defaults".
+/// Settings window with two tabs:
+/// - **General**: press-to-record Dictate shortcuts (supporting single modifiers
+///   like `Fn` or `Left Cmd`, modifier chords like `Fn + Left Option`, standard
+///   combos, function keys, extra mouse buttons, and multiple bindings), DeepSeek
+///   Model, optional API Key override, Debug Mode toggle, "Open Debug Folder…",
+///   and "Reset to Defaults".
+/// - **Transcriptions**: scrollable history of final transcriptions from the
+///   past 7 days with date/time and one-click copy.
 ///
 /// No Save button: shortcuts apply immediately on capture; Model and API Key
-/// commit on Return, loss of focus, or app resign active; Debug Mode toggles
-/// immediately without re-checking availability.
+/// commit on Return, loss of focus, tab switch, or app resign active; Debug Mode
+/// toggles immediately without re-checking availability.
 ///
 /// The view is instantiated inside the `Settings { ... }` scene in
 /// `SpeakCleanApp.body` and receives the shared `RecordingCoordinator`
 /// by reference.
 @MainActor
 struct SettingsView: View {
+    private enum SettingsTab: Hashable {
+        case general
+        case transcriptions
+    }
+
     private struct ShortcutSlot: Identifiable, Equatable {
         let id: UUID
         var shortcut: Shortcut?
@@ -28,9 +37,11 @@ struct SettingsView: View {
 
     /// The app's single coordinator. Used to pause/reinstall hotkey monitors
     /// during shortcut capture, trigger an availability re-check after a
-    /// model or API key change, and bind the Debug Mode toggle.
+    /// model or API key change, bind the Debug Mode toggle, and read/copy
+    /// recent transcriptions.
     let coordinator: RecordingCoordinator
 
+    @State private var selectedTab: SettingsTab = .general
     @State private var slots: [ShortcutSlot] = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
     @State private var activeSlotID: UUID?
     @State private var modelText: String = AppConfig.cleanupModel
@@ -43,6 +54,51 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        TabView(selection: $selectedTab) {
+            Tab("General", systemImage: "gearshape", value: SettingsTab.general) {
+                generalTab
+            }
+
+            Tab("Transcriptions", systemImage: "text.bubble", value: SettingsTab.transcriptions) {
+                TranscriptionsHistoryView(coordinator: coordinator)
+            }
+        }
+        .onChange(of: selectedTab) { previous, current in
+            if previous == .general {
+                cancelRecording()
+                commitModel()
+                commitAPIKey()
+            }
+            if current == .transcriptions {
+                coordinator.refreshTranscriptions()
+            }
+        }
+        .onChange(of: activeSlotID) { _, newValue in
+            coordinator.isCapturingShortcut = (newValue != nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            cancelRecording()
+            commitModel()
+            commitAPIKey()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            cancelRecording()
+        }
+        .onAppear {
+            if activeSlotID == nil {
+                slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
+            }
+            coordinator.refreshTranscriptions()
+        }
+        .onDisappear {
+            cancelRecording()
+            coordinator.isCapturingShortcut = false
+        }
+    }
+
+    // MARK: - General tab
+
+    private var generalTab: some View {
         VStack(alignment: .leading, spacing: 18) {
             // MARK: Dictate shortcuts (press-to-record)
             HStack(alignment: .top, spacing: 20) {
@@ -120,9 +176,10 @@ struct SettingsView: View {
                     get: { coordinator.debugMode },
                     set: { coordinator.setDebugMode($0) }
                 ))
-                Text("Saves audio, raw transcript, and cleaned text locally for investigation.")
+                Text("Saves audio, raw transcript, and cleaned text locally for investigation. Entries older than 7 days are automatically removed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {
@@ -132,32 +189,12 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 520)
         .contentShape(Rectangle())
         .onTapGesture {
             if activeSlotID != nil {
                 cancelRecording()
             }
-        }
-        .onChange(of: activeSlotID) { _, newValue in
-            coordinator.isCapturingShortcut = (newValue != nil)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            cancelRecording()
-            commitModel()
-            commitAPIKey()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            cancelRecording()
-        }
-        .onAppear {
-            if activeSlotID == nil {
-                slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
-            }
-        }
-        .onDisappear {
-            cancelRecording()
-            coordinator.isCapturingShortcut = false
         }
     }
 
@@ -246,5 +283,147 @@ struct SettingsView: View {
         coordinator.setDebugMode(AppConfig.defaultDebugMode)
         coordinator.reinstallHotkey()
         Task { await coordinator.reset() }
+    }
+}
+
+// MARK: - Transcriptions tab
+
+/// Scrollable list of recent final transcriptions (kept for 7 days) with
+/// date/time, selectable text, and a Copy button on each entry.
+@MainActor
+private struct TranscriptionsHistoryView: View {
+    let coordinator: RecordingCoordinator
+
+    @State private var searchText: String = ""
+    @State private var copiedEntryID: UUID?
+    @State private var copyFeedbackTask: Task<Void, Never>?
+
+    private var filteredEntries: [TranscriptionEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return coordinator.transcriptions }
+        return coordinator.transcriptions.filter {
+            $0.text.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(headerTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text("Kept for 7 days")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !coordinator.transcriptions.isEmpty {
+                TextField("Filter transcriptions…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if coordinator.transcriptions.isEmpty {
+                ContentUnavailableView(
+                    "No Transcriptions",
+                    systemImage: "text.bubble",
+                    description: Text("Completed dictations from the last 7 days will appear here.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredEntries.isEmpty {
+                ContentUnavailableView.search(text: searchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(filteredEntries) { entry in
+                            TranscriptionRow(
+                                entry: entry,
+                                isCopied: copiedEntryID == entry.id,
+                                onCopy: { copy(entry) }
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 420)
+        .onAppear {
+            coordinator.refreshTranscriptions()
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+        }
+    }
+
+    private var headerTitle: String {
+        let total = coordinator.transcriptions.count
+        if total == 0 {
+            return "Transcriptions"
+        }
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(filteredEntries.count) of \(total) transcriptions"
+        }
+        return total == 1 ? "1 transcription" : "\(total) transcriptions"
+    }
+
+    private func copy(_ entry: TranscriptionEntry) {
+        coordinator.copyTranscription(entry)
+        copiedEntryID = entry.id
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            if copiedEntryID == entry.id {
+                copiedEntryID = nil
+            }
+        }
+    }
+}
+
+private struct TranscriptionRow: View {
+    let entry: TranscriptionEntry
+    let isCopied: Bool
+    let onCopy: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+
+                Spacer()
+
+                Button(action: onCopy) {
+                    if isCopied {
+                        Label("Copied", systemImage: "checkmark")
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Text(entry.text)
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .padding(12)
+        .background(
+            Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+        )
     }
 }
