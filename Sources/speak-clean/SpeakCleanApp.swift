@@ -102,6 +102,9 @@ struct SpeakCleanApp: App {
             }
             SettingsMenuButton()
             Button("Edit Dictionary…") { coordinator.editDictionary() }
+            if coordinator.debugMode {
+                Button("Open Debug Folder…") { coordinator.openDebugFolder() }
+            }
             Button("Reset") { Task { await coordinator.reset() } }
             Divider()
             Button("Quit") { NSApplication.shared.terminate(nil) }

@@ -20,6 +20,9 @@ enum AppConfig {
     /// Registered default for the DeepSeek cleanup model ID.
     static let defaultCleanupModel = TextCleaner.defaultModel
 
+    /// Registered default for debug mode (off unless explicitly enabled).
+    static let defaultDebugMode = false
+
     /// UserDefaults key for the DeepSeek model ID. Intentionally distinct
     /// from the legacy Ollama `"cleanupModel"` key so existing plists with
     /// `"gemma4:e2b"` don't break on upgrade.
@@ -30,6 +33,10 @@ enum AppConfig {
     /// `DEEPSEEK_API_KEY` in the process environment or `~/.env`.
     private static let apiKeyKey = "deepseekApiKey"
 
+    /// UserDefaults key for debug mode. When enabled, every recording saves
+    /// audio, raw transcript, cleaned text, and metadata under `debugDir`.
+    private static let debugModeKey = "debugMode"
+
     /// The configured UserDefaults with registered defaults for any
     /// missing keys. Force-unwrapped because `suiteName` is a valid
     /// non-nil identifier.
@@ -39,12 +46,14 @@ enum AppConfig {
             "shortcut": defaultShortcut,
             modelKey: defaultCleanupModel,
             apiKeyKey: "",
+            debugModeKey: defaultDebugMode,
         ])
         return d
     }()
 
     /// `~/Library/Application Support/SpeakClean/` — created lazily by
-    /// `openDictionary()` on first use. Holds the dictionary file.
+    /// `openDictionary()` or `openDebugFolder()` on first use. Holds the
+    /// dictionary file and debug recordings folder.
     private static let appSupportDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base.appendingPathComponent("SpeakClean")
@@ -53,6 +62,10 @@ enum AppConfig {
     /// Absolute path to the user's custom-dictionary text file.
     /// Read at the start of every recording via `loadDictionary()`.
     static let dictionaryURL: URL = appSupportDir.appendingPathComponent("dictionary.txt")
+
+    /// `~/Library/Application Support/SpeakClean/Debug/` — parent directory
+    /// for per-recording debug artifact folders when `debugMode` is enabled.
+    static let debugDir: URL = appSupportDir.appendingPathComponent("Debug", isDirectory: true)
 
     // MARK: - Preferences
 
@@ -81,6 +94,13 @@ enum AppConfig {
     /// Effective DeepSeek API key (Settings override → env → `~/.env`).
     static var resolvedAPIKey: String? {
         TextCleaner.resolveAPIKey(override: apiKey)
+    }
+
+    /// Whether debug mode is enabled. Change from Settings or with
+    /// `defaults write local.speakclean debugMode -bool true`.
+    static var debugMode: Bool {
+        get { defaults.bool(forKey: debugModeKey) }
+        set { defaults.set(newValue, forKey: debugModeKey) }
     }
 
     /// Parse an arbitrary shortcut string like `"cmd+shift+d"` into an
@@ -162,5 +182,14 @@ enum AppConfig {
             )
         }
         NSWorkspace.shared.open(dictionaryURL)
+    }
+
+    // MARK: - Debug folder
+
+    /// Reveal the local debug recordings folder in Finder, creating it
+    /// if it doesn't exist yet.
+    static func openDebugFolder() {
+        try? FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(debugDir)
     }
 }

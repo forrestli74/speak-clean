@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// Minimal Settings pane: a `Form` with Shortcut, DeepSeek Model, and an
-/// optional API Key override field, plus a "Reset to Defaults" button.
-/// Each field commits on Return, loss of focus, or app resign active (no
-/// Save button). Invalid shortcut input keeps its red-border state and
-/// does not persist; the previously installed shortcut keeps working.
-/// Model and API key changes trigger an availability re-check via
-/// `AppController.reset()`.
+/// Minimal Settings pane: a `Form` with Shortcut, DeepSeek Model, an
+/// optional API Key override field, a Debug Mode toggle, and a "Reset to
+/// Defaults" button. Each text field commits on Return, loss of focus, or
+/// app resign active (no Save button). Invalid shortcut input keeps its
+/// red-border state and does not persist; the previously installed shortcut
+/// keeps working. Model and API key changes trigger an availability re-check
+/// via `AppController.reset()`. Debug mode toggles immediately without
+/// re-checking availability.
 ///
 /// The view is instantiated inside the `Settings { ... }` scene in
 /// `SpeakCleanApp.body` and receives the shared `RecordingCoordinator`
@@ -14,9 +15,9 @@ import SwiftUI
 @MainActor
 struct SettingsView: View {
     /// The app's single coordinator. Used to reinstall the hotkey
-    /// monitor after a shortcut change and to trigger an availability
-    /// re-check after a model or API key change. Not observed — the view
-    /// does not render from coordinator state.
+    /// monitor after a shortcut change, trigger an availability
+    /// re-check after a model or API key change, and bind the
+    /// Debug Mode toggle.
     let coordinator: RecordingCoordinator
 
     @State private var shortcutText: String = AppConfig.shortcut
@@ -68,7 +69,16 @@ struct SettingsView: View {
                     if wasFocused && !isFocused { commitAPIKey() }
                 }
 
+            Toggle("Debug Mode", isOn: Binding(
+                get: { coordinator.debugMode },
+                set: { coordinator.setDebugMode($0) }
+            ))
+            Text("Saves audio, raw transcript, and cleaned text locally for investigation.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             HStack {
+                Button("Open Debug Folder…") { coordinator.openDebugFolder() }
                 Spacer()
                 Button("Reset to Defaults") { resetToDefaults() }
             }
@@ -118,6 +128,7 @@ struct SettingsView: View {
         shortcutText = AppConfig.defaultShortcut
         modelText = AppConfig.defaultCleanupModel
         apiKeyText = ""
+        coordinator.setDebugMode(AppConfig.defaultDebugMode)
         coordinator.reinstallHotkey()
         Task { await coordinator.reset() }
     }

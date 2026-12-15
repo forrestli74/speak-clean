@@ -35,7 +35,18 @@ Provide your DeepSeek API key in any of these ways (checked in order):
 1. Open the menu-bar icon → **Settings…** and paste it into **API Key**, or
 2. Set `DEEPSEEK_API_KEY=sk-...` in your `~/.env` file (or environment).
 
-The menu-bar icon shows readiness. Click it for Settings (change shortcut, DeepSeek model, or API key) and a Reset action if something needs re-checking.
+The menu-bar icon shows readiness. Click it for Settings (change shortcut, DeepSeek model, API key, or toggle Debug Mode) and a Reset action if something needs re-checking.
+
+## Debug Mode
+
+Enable **Debug Mode** in **Settings…** (or via `defaults write local.speakclean debugMode -bool true`) to save each recording locally under `~/Library/Application Support/SpeakClean/Debug/<timestamp>/`:
+
+- `audio.wav` — PCM audio captured and sent to `SpeechAnalyzer`
+- `transcript.txt` — raw speech-to-text transcript
+- `cleaned.txt` — cleaned output returned by DeepSeek
+- `metadata.json` — model, locale, dictionary, timings, raw/cleaned text, and any error
+
+Click **Open Debug Folder…** in Settings or the menu bar to inspect recordings in Finder.
 
 ## Development
 
