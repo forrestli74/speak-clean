@@ -118,6 +118,7 @@ public struct DebugRecordingSession: Sendable {
         public let cleaned: String?
         public let audioFile: String?
         public let error: String?
+        public let sttProvider: String?
 
         public init(
             timestamp: String,
@@ -130,7 +131,8 @@ public struct DebugRecordingSession: Sendable {
             raw: String?,
             cleaned: String?,
             audioFile: String? = "audio.wav",
-            error: String? = nil
+            error: String? = nil,
+            sttProvider: String? = nil
         ) {
             self.timestamp = timestamp
             self.model = model
@@ -143,6 +145,7 @@ public struct DebugRecordingSession: Sendable {
             self.cleaned = cleaned
             self.audioFile = audioFile
             self.error = error
+            self.sttProvider = sttProvider
         }
     }
 

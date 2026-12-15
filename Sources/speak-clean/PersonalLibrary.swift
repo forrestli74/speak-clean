@@ -23,6 +23,12 @@ enum AppConfig {
     /// Registered default for debug mode (off unless explicitly enabled).
     static let defaultDebugMode = false
 
+    /// Registered default for the speech-to-text backend.
+    static let defaultSTTProvider: STTProvider = .appleNative
+
+    /// Registered default for the DashScope OpenAI-compatible base URL.
+    static let defaultDashScopeBaseURL = QwenASRClient.defaultBaseURL
+
     /// UserDefaults key for the DeepSeek model ID. Intentionally distinct
     /// from the legacy Ollama `"cleanupModel"` key so existing plists with
     /// `"gemma4:e2b"` don't break on upgrade.
@@ -32,6 +38,19 @@ enum AppConfig {
     /// When empty, `TextCleaner.resolveAPIKey` falls back to
     /// `DEEPSEEK_API_KEY` in the process environment or `~/.env`.
     private static let apiKeyKey = "deepseekApiKey"
+
+    /// UserDefaults key for the selected speech-to-text provider (`STTProvider.rawValue`).
+    private static let sttProviderKey = "sttProvider"
+
+    /// UserDefaults key for an optional DashScope API key override.
+    /// When empty, `QwenASRClient.resolveAPIKey` falls back to
+    /// `DASHSCOPE_API_KEY` in the process environment or `~/.env`.
+    private static let dashscopeApiKeyKey = "dashscopeApiKey"
+
+    /// UserDefaults key for an optional DashScope base URL override.
+    /// When empty, `QwenASRClient.resolveBaseURL` falls back to
+    /// `DASHSCOPE_BASE_URL` in the environment / `~/.env`, then `defaultDashScopeBaseURL`.
+    private static let dashscopeBaseURLKey = "dashscopeBaseURL"
 
     /// UserDefaults key for the ordered list of configured shortcuts.
     /// When unset, `shortcuts` falls back to parsing the legacy `"shortcut"` key.
@@ -50,6 +69,9 @@ enum AppConfig {
             "shortcut": defaultShortcut,
             modelKey: defaultCleanupModel,
             apiKeyKey: "",
+            sttProviderKey: defaultSTTProvider.rawValue,
+            dashscopeApiKeyKey: "",
+            dashscopeBaseURLKey: "",
             debugModeKey: defaultDebugMode,
         ])
         return d
@@ -141,6 +163,40 @@ enum AppConfig {
     /// Effective DeepSeek API key (Settings override → env → `~/.env`).
     static var resolvedAPIKey: String? {
         TextCleaner.resolveAPIKey(override: apiKey)
+    }
+
+    /// Speech-to-text backend (`apple-native` or `qwen-audio-3.1-asr-flash`).
+    static var sttProvider: STTProvider {
+        get {
+            guard let raw = defaults.string(forKey: sttProviderKey),
+                  let parsed = STTProvider(rawValue: raw) else {
+                return defaultSTTProvider
+            }
+            return parsed
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: sttProviderKey)
+        }
+    }
+
+    /// Optional DashScope API key override stored in UserDefaults.
+    /// Leave empty to use `DASHSCOPE_API_KEY`, `~/.dashscope/api_key`, or `~/.env`.
+    static var dashscopeApiKey: String {
+        get { defaults.string(forKey: dashscopeApiKeyKey) ?? "" }
+        set { defaults.set(newValue, forKey: dashscopeApiKeyKey) }
+    }
+
+    /// Optional DashScope OpenAI-compatible base URL override stored in UserDefaults.
+    /// Leave empty to use `DASHSCOPE_BASE_URL` from the environment / `~/.env`,
+    /// or the default China (Beijing) endpoint.
+    static var dashscopeBaseURL: String {
+        get { defaults.string(forKey: dashscopeBaseURLKey) ?? "" }
+        set { defaults.set(newValue, forKey: dashscopeBaseURLKey) }
+    }
+
+    /// Effective DashScope base URL (Settings override → env → `~/.env` → default).
+    static var resolvedDashScopeBaseURL: String {
+        QwenASRClient.resolveBaseURL(override: dashscopeBaseURL)
     }
 
     /// Whether debug mode is enabled. Change from Settings or with

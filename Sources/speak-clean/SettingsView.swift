@@ -5,13 +5,15 @@ import SwiftUI
 /// Settings window with two tabs:
 /// - **General**: press-to-record Dictate shortcuts (supporting single modifiers
 ///   like `Fn` or `Left Cmd`, modifier chords like `Fn + Left Option`, standard
-///   combos, function keys, extra mouse buttons, and multiple bindings), DeepSeek
-///   Model, optional API Key override, Debug Mode toggle, "Open Debug Folder…",
-///   and "Reset to Defaults".
+///   combos, function keys, extra mouse buttons, and multiple bindings),
+///   Speech-to-Text engine selection (Apple SpeechAnalyzer vs
+///   Qwen-Audio-3.1-ASR-Flash), DeepSeek Cleanup Model, optional API Key
+///   overrides, Debug Mode toggle, "Open Debug Folder…", and
+///   "Reset to Defaults".
 /// - **Transcriptions**: scrollable history of final transcriptions from the
 ///   past 7 days with date/time and one-click copy.
 ///
-/// No Save button: shortcuts apply immediately on capture; Model and API Key
+/// No Save button: shortcuts and pickers apply immediately; text/key fields
 /// commit on Return, loss of focus, tab switch, or app resign active; Debug Mode
 /// toggles immediately without re-checking availability.
 ///
@@ -37,15 +39,23 @@ struct SettingsView: View {
 
     /// The app's single coordinator. Used to pause/reinstall hotkey monitors
     /// during shortcut capture, trigger an availability re-check after a
-    /// model or API key change, bind the Debug Mode toggle, and read/copy
+    /// provider/model/API key change, bind the Debug Mode toggle, and read/copy
     /// recent transcriptions.
     let coordinator: RecordingCoordinator
 
     @State private var selectedTab: SettingsTab = .general
     @State private var slots: [ShortcutSlot] = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
     @State private var activeSlotID: UUID?
+    @State private var sttProvider: STTProvider = AppConfig.sttProvider
+    @State private var dashscopePreset: DashScopeEndpointPreset = DashScopeEndpointPreset.from(
+        baseURL: AppConfig.resolvedDashScopeBaseURL
+    )
+    @State private var dashscopeBaseURLText: String = AppConfig.resolvedDashScopeBaseURL
+    @State private var dashscopeKeyText: String = AppConfig.dashscopeApiKey
     @State private var modelText: String = AppConfig.cleanupModel
     @State private var apiKeyText: String = AppConfig.apiKey
+    @FocusState private var dashscopeBaseURLFocused: Bool
+    @FocusState private var dashscopeKeyFocused: Bool
     @FocusState private var modelFocused: Bool
     @FocusState private var apiKeyFocused: Bool
 
@@ -66,6 +76,8 @@ struct SettingsView: View {
         .onChange(of: selectedTab) { previous, current in
             if previous == .general {
                 cancelRecording()
+                commitDashScopeBaseURL()
+                commitDashScopeKey()
                 commitModel()
                 commitAPIKey()
             }
@@ -78,6 +90,8 @@ struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             cancelRecording()
+            commitDashScopeBaseURL()
+            commitDashScopeKey()
             commitModel()
             commitAPIKey()
         }
@@ -150,9 +164,71 @@ struct SettingsView: View {
 
             Divider()
 
-            // MARK: Cleanup settings
+            // MARK: Speech-to-Text settings
             Form {
-                TextField("Model", text: $modelText)
+                Picker("Speech-to-Text", selection: $sttProvider) {
+                    ForEach(STTProvider.allCases) { provider in
+                        Text(provider.displayName).tag(provider)
+                    }
+                }
+                .onChange(of: sttProvider) { _, newProvider in
+                    cancelRecording()
+                    guard newProvider != AppConfig.sttProvider else { return }
+                    AppConfig.sttProvider = newProvider
+                    Task { await coordinator.reset() }
+                }
+
+                if sttProvider == .qwenASRFlash {
+                    Picker("DashScope Region", selection: $dashscopePreset) {
+                        Text("China (Beijing)").tag(DashScopeEndpointPreset.china)
+                        Text("International (Singapore)").tag(DashScopeEndpointPreset.international)
+                        Text("Custom…").tag(DashScopeEndpointPreset.custom)
+                    }
+                    .onChange(of: dashscopePreset) { _, newPreset in
+                        cancelRecording()
+                        if let presetURL = newPreset.baseURL {
+                            dashscopeBaseURLText = presetURL
+                            commitDashScopeBaseURL(presetURL)
+                        } else {
+                            dashscopeBaseURLFocused = true
+                        }
+                    }
+
+                    if dashscopePreset == .custom {
+                        TextField(
+                            "DashScope URL",
+                            text: $dashscopeBaseURLText,
+                            prompt: Text(QwenASRClient.defaultBaseURL)
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .focused($dashscopeBaseURLFocused)
+                        .onSubmit { commitDashScopeBaseURL() }
+                        .onChange(of: dashscopeBaseURLFocused) { wasFocused, isFocused in
+                            if isFocused { cancelRecording() }
+                            if wasFocused && !isFocused { commitDashScopeBaseURL() }
+                        }
+                    }
+
+                    SecureField(
+                        "DashScope Key",
+                        text: $dashscopeKeyText,
+                        prompt: Text("Optional — uses ~/.dashscope/api_key")
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .focused($dashscopeKeyFocused)
+                    .onSubmit { commitDashScopeKey() }
+                    .onChange(of: dashscopeKeyFocused) { wasFocused, isFocused in
+                        if isFocused { cancelRecording() }
+                        if wasFocused && !isFocused { commitDashScopeKey() }
+                    }
+                }
+            }
+
+            Divider()
+
+            // MARK: Cleanup settings (DeepSeek)
+            Form {
+                TextField("Cleanup Model", text: $modelText)
                     .textFieldStyle(.roundedBorder)
                     .focused($modelFocused)
                     .onSubmit { commitModel() }
@@ -161,7 +237,7 @@ struct SettingsView: View {
                         if wasFocused && !isFocused { commitModel() }
                     }
 
-                SecureField("API Key", text: $apiKeyText, prompt: Text("Optional — uses ~/.env DEEPSEEK_API_KEY"))
+                SecureField("DeepSeek Key", text: $apiKeyText, prompt: Text("Optional — uses ~/.env DEEPSEEK_API_KEY"))
                     .textFieldStyle(.roundedBorder)
                     .focused($apiKeyFocused)
                     .onSubmit { commitAPIKey() }
@@ -203,8 +279,7 @@ struct SettingsView: View {
     private func startRecording(slotID: UUID) {
         // Drop any unfinished "Add another" slot before switching focus.
         slots.removeAll { $0.shortcut == nil && $0.id != slotID }
-        modelFocused = false
-        apiKeyFocused = false
+        clearTextFocus()
         activeSlotID = slotID
     }
 
@@ -212,9 +287,15 @@ struct SettingsView: View {
         slots.removeAll { $0.shortcut == nil }
         let newSlot = ShortcutSlot(shortcut: nil)
         slots.append(newSlot)
+        clearTextFocus()
+        activeSlotID = newSlot.id
+    }
+
+    private func clearTextFocus() {
+        dashscopeBaseURLFocused = false
+        dashscopeKeyFocused = false
         modelFocused = false
         apiKeyFocused = false
-        activeSlotID = newSlot.id
     }
 
     private func commitShortcut(_ captured: Shortcut, for slotID: UUID) {
@@ -252,6 +333,32 @@ struct SettingsView: View {
 
     // MARK: - Other settings
 
+    private func commitDashScopeBaseURL(_ explicit: String? = nil) {
+        let raw = explicit ?? dashscopeBaseURLText
+        let normalized = QwenASRClient.normalizeBaseURL(raw)
+        if normalized.isEmpty {
+            let resolved = QwenASRClient.resolveBaseURL(override: nil)
+            dashscopeBaseURLText = resolved
+            dashscopePreset = DashScopeEndpointPreset.from(baseURL: resolved)
+            guard !AppConfig.dashscopeBaseURL.isEmpty else { return }
+            AppConfig.dashscopeBaseURL = ""
+            Task { await coordinator.reset() }
+            return
+        }
+        dashscopeBaseURLText = normalized
+        guard normalized != AppConfig.dashscopeBaseURL else { return }
+        AppConfig.dashscopeBaseURL = normalized
+        Task { await coordinator.reset() }
+    }
+
+    private func commitDashScopeKey() {
+        let trimmed = dashscopeKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != AppConfig.dashscopeApiKey else { return }
+        AppConfig.dashscopeApiKey = trimmed
+        dashscopeKeyText = trimmed
+        Task { await coordinator.reset() }
+    }
+
     private func commitModel() {
         let trimmed = modelText.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
@@ -275,9 +382,16 @@ struct SettingsView: View {
     private func resetToDefaults() {
         cancelRecording()
         AppConfig.resetShortcuts()
+        AppConfig.sttProvider = AppConfig.defaultSTTProvider
+        AppConfig.dashscopeApiKey = ""
+        AppConfig.dashscopeBaseURL = ""
         AppConfig.cleanupModel = AppConfig.defaultCleanupModel
         AppConfig.apiKey = ""
         slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
+        sttProvider = AppConfig.defaultSTTProvider
+        dashscopeKeyText = ""
+        dashscopeBaseURLText = AppConfig.resolvedDashScopeBaseURL
+        dashscopePreset = DashScopeEndpointPreset.from(baseURL: AppConfig.resolvedDashScopeBaseURL)
         modelText = AppConfig.defaultCleanupModel
         apiKeyText = ""
         coordinator.setDebugMode(AppConfig.defaultDebugMode)

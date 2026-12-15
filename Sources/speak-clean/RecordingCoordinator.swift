@@ -85,6 +85,10 @@ final class RecordingCoordinator {
     /// or `nil` when debug mode is off.
     @ObservationIgnored private var activeDebugSession: DebugRecordingSession?
 
+    /// Speech-to-text backend captured when `startRecording()` begins so
+    /// changing Settings mid-recording never mixes providers between start/stop.
+    @ObservationIgnored private var activeSTTProvider: STTProvider = .appleNative
+
     /// `NSEvent.addGlobalMonitorForEvents` / `addLocalMonitorForEvents`
     /// handles. Stored so `deinit` can remove them.
     @ObservationIgnored private var globalMonitor: Any?
@@ -111,10 +115,22 @@ final class RecordingCoordinator {
             // Read the user-configured model and optional API key on the main
             // actor at each check time, so Settings or `defaults write` changes
             // take effect on the next Reset.
-            let (model, apiKey) = await MainActor.run {
-                (AppConfig.cleanupModel, AppConfig.apiKey)
+            let (model, apiKey, sttProvider, dashscopeApiKey, dashscopeBaseURL) = await MainActor.run {
+                (
+                    AppConfig.cleanupModel,
+                    AppConfig.apiKey,
+                    AppConfig.sttProvider,
+                    AppConfig.dashscopeApiKey,
+                    AppConfig.dashscopeBaseURL
+                )
             }
-            return await runAvailabilityChecks(cleanupModel: model, apiKey: apiKey)
+            return await runAvailabilityChecks(
+                cleanupModel: model,
+                apiKey: apiKey,
+                sttProvider: sttProvider,
+                dashscopeApiKey: dashscopeApiKey,
+                dashscopeBaseURL: dashscopeBaseURL
+            )
         })
         // Self-bootstrap. `SwiftUI Scene` has no `.task` modifier, and
         // `MenuBarExtra`'s content closure only renders when the menu is
@@ -318,6 +334,9 @@ final class RecordingCoordinator {
         guard case .ready = controller.state, inFlight == nil, phase == .idle else { return }
         phase = .recording
 
+        let sttProvider = AppConfig.sttProvider
+        activeSTTProvider = sttProvider
+
         let debugSession: DebugRecordingSession?
         if AppConfig.debugMode {
             DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
@@ -334,13 +353,19 @@ final class RecordingCoordinator {
 
         Task { @MainActor in
             do {
-                try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
+                switch sttProvider {
+                case .appleNative:
+                    try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
+                case .qwenASRFlash:
+                    try await controller.qwenTranscriber.start(audioOutputURL: debugSession?.audioURL)
+                }
             } catch {
                 print("[recording] start failed: \(error)")
                 if let debugSession {
                     Self.writeDebugMetadata(
                         to: debugSession,
                         model: AppConfig.cleanupModel,
+                        sttProvider: sttProvider.rawValue,
                         dictionary: AppConfig.loadDictionary(),
                         transcribeMs: nil,
                         cleanMs: nil,
@@ -371,6 +396,7 @@ final class RecordingCoordinator {
         phase = .processing
 
         let controller = self.controller
+        let sttProvider = self.activeSTTProvider
         let debugSession = self.activeDebugSession
         self.activeDebugSession = nil
 
@@ -382,16 +408,29 @@ final class RecordingCoordinator {
             let dictionary = AppConfig.loadDictionary()
             let model = AppConfig.cleanupModel
             let apiKey = AppConfig.apiKey
+            let dashscopeApiKey = AppConfig.dashscopeApiKey
+            let dashscopeBaseURL = AppConfig.dashscopeBaseURL
             let t0 = CFAbsoluteTimeGetCurrent()
             var raw: String?
             var transcribeMs: Int?
             do {
-                let rawTranscript = try await controller.transcriber.stop()
+                let rawTranscript: String
+                switch sttProvider {
+                case .appleNative:
+                    rawTranscript = try await controller.transcriber.stop()
+                case .qwenASRFlash:
+                    rawTranscript = try await controller.qwenTranscriber.stop(
+                        dictionary: dictionary,
+                        model: QwenASRClient.defaultModel,
+                        apiKey: dashscopeApiKey,
+                        baseURL: dashscopeBaseURL
+                    )
+                }
                 let t1 = CFAbsoluteTimeGetCurrent()
                 let rawElapsedMs = Self.msInt(t1 - t0)
                 raw = rawTranscript
                 transcribeMs = rawElapsedMs
-                print("[raw] \(rawTranscript.isEmpty ? "(empty)" : rawTranscript) — transcribe=\(rawElapsedMs)ms")
+                print("[raw] \(rawTranscript.isEmpty ? "(empty)" : rawTranscript) — stt=\(sttProvider.rawValue) transcribe=\(rawElapsedMs)ms")
 
                 if let debugSession {
                     do {
@@ -421,6 +460,7 @@ final class RecordingCoordinator {
                     Self.writeDebugMetadata(
                         to: debugSession,
                         model: model,
+                        sttProvider: sttProvider.rawValue,
                         dictionary: dictionary,
                         transcribeMs: rawElapsedMs,
                         cleanMs: cleanElapsedMs,
@@ -445,6 +485,7 @@ final class RecordingCoordinator {
                     Self.writeDebugMetadata(
                         to: debugSession,
                         model: model,
+                        sttProvider: sttProvider.rawValue,
                         dictionary: dictionary,
                         transcribeMs: transcribeMs,
                         cleanMs: nil,
@@ -508,6 +549,7 @@ final class RecordingCoordinator {
     private static func writeDebugMetadata(
         to session: DebugRecordingSession,
         model: String,
+        sttProvider: String,
         dictionary: [String],
         transcribeMs: Int?,
         cleanMs: Int?,
@@ -530,7 +572,8 @@ final class RecordingCoordinator {
             raw: raw,
             cleaned: cleaned,
             audioFile: audioFile,
-            error: error
+            error: error,
+            sttProvider: sttProvider
         )
         do {
             try session.saveMetadata(metadata)

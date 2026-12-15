@@ -30,8 +30,11 @@ final class AppController {
     /// a fake that returns a preset state without touching live APIs.
     @ObservationIgnored private let check: () async -> State
 
-    /// The single recording session holder.
+    /// Apple on-device streaming speech transcriber.
     let transcriber = Transcriber()
+
+    /// DashScope Qwen-Audio-3.1-ASR-Flash recorder + transcriber.
+    let qwenTranscriber = QwenASRTranscriber()
 
     init(check: @escaping () async -> State) {
         self.check = check
@@ -42,6 +45,7 @@ final class AppController {
     /// to its result.
     func reset() async {
         await transcriber.cancel()
+        qwenTranscriber.cancel()
         setState(.notReady(reason: "Checking availability…"))
         setState(await check())
     }

@@ -23,6 +23,25 @@ struct TextCleanerInstructionsTests {
         #expect(s.contains("um"))
         #expect(s.contains("you know"))
     }
+
+    @Test func instructionsCoverNaturalAndSpokenPunctuation() {
+        let s = TextCleaner.instructions(dictionary: [])
+        #expect(s.contains("Add and fix natural punctuation"))
+        #expect(s.contains("question marks (\"?\")"))
+        #expect(s.contains("commas (\",\")"))
+        #expect(s.contains("periods (\".\")"))
+        #expect(s.contains("\"new line\""))
+        #expect(s.contains("\"unquote\""))
+        #expect(s.contains("wrap your reply in quotation marks"))
+    }
+}
+
+@Suite("Transcriber configuration")
+struct TranscriberConfigTests {
+
+    @Test func enablesAutomaticPunctuation() {
+        #expect(Transcriber.transcriptionOptions.contains(.punctuation))
+    }
 }
 
 @Suite("TextCleaner.resolveAPIKey")
