@@ -45,11 +45,15 @@ public final class Transcriber {
     /// and one consuming `transcriber.results` to build up
     /// `accumulated`.
     ///
+    /// When `audioOutputURL` is provided (debug mode), converted buffers
+    /// fed to `SpeechAnalyzer` are also mirrored to a WAV file at that path.
+    /// Audio file setup errors are logged without failing transcription.
+    ///
     /// Throws `Error` on any setup failure (unsupported locale, format
     /// incompatibility, engine init failure, or if another session is
     /// still active). Caller (AppDelegate) should treat any throw as
     /// terminal — the app goes to `.notReady` and awaits Reset.
-    public func start() async throws {
+    public func start(audioOutputURL: URL? = nil) async throws {
         guard session == nil else { throw Error(reason: "Recording already in progress") }
 
         guard let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale.current) else {
@@ -77,11 +81,24 @@ public final class Transcriber {
             throw Error(reason: "Could not build audio converter \(hwFormat) → \(targetFormat)")
         }
 
+        let audioWriter: AudioFileWriter?
+        if let audioOutputURL {
+            do {
+                audioWriter = try AudioFileWriter(url: audioOutputURL, format: targetFormat)
+            } catch {
+                print("[debug] could not open audio output at \(audioOutputURL.path): \(error.localizedDescription)")
+                audioWriter = nil
+            }
+        } else {
+            audioWriter = nil
+        }
+
         let bridge = TapBridge(
             builder: inputBuilder,
             converter: converter,
             targetFormat: targetFormat,
-            hwFormat: hwFormat
+            hwFormat: hwFormat,
+            audioWriter: audioWriter
         )
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { @Sendable buffer, _ in
             bridge.handle(buffer: buffer)
@@ -91,6 +108,7 @@ public final class Transcriber {
             try engine.start()
         } catch {
             engine.inputNode.removeTap(onBus: 0)
+            audioWriter?.finish()
             inputBuilder.finish()
             throw Error(reason: "Audio engine failed: \(error.localizedDescription)")
         }
@@ -111,7 +129,8 @@ public final class Transcriber {
             engine: engine,
             inputBuilder: inputBuilder,
             resultsTask: resultsTask,
-            analyzerTask: analyzerTask
+            analyzerTask: analyzerTask,
+            audioWriter: audioWriter
         )
     }
 
@@ -129,6 +148,7 @@ public final class Transcriber {
 
         s.engine.inputNode.removeTap(onBus: 0)
         s.engine.stop()
+        s.audioWriter?.finish()
         s.inputBuilder.finish()
 
         _ = try await s.analyzerTask.value
@@ -149,6 +169,7 @@ public final class Transcriber {
 
         s.engine.inputNode.removeTap(onBus: 0)
         s.engine.stop()
+        s.audioWriter?.finish()
         s.inputBuilder.finish()
         await s.analyzer.cancelAndFinishNow()
         s.analyzerTask.cancel()
@@ -177,15 +198,19 @@ public final class Transcriber {
         let targetFormat: AVAudioFormat
         /// Format the microphone hardware emits. Used to size output.
         let hwFormat: AVAudioFormat
+        /// Optional WAV sink active when debug mode is enabled.
+        let audioWriter: AudioFileWriter?
 
         init(builder: AsyncStream<AnalyzerInput>.Continuation,
              converter: AVAudioConverter,
              targetFormat: AVAudioFormat,
-             hwFormat: AVAudioFormat) {
+             hwFormat: AVAudioFormat,
+             audioWriter: AudioFileWriter?) {
             self.builder = builder
             self.converter = converter
             self.targetFormat = targetFormat
             self.hwFormat = hwFormat
+            self.audioWriter = audioWriter
         }
 
         /// Called once per mic tap. Converts the hw-format buffer to the
@@ -217,6 +242,7 @@ public final class Transcriber {
                 return buffer
             }
             if err == nil && out.frameLength > 0 {
+                audioWriter?.write(out)
                 builder.yield(AnalyzerInput(buffer: out))
             }
         }
@@ -240,5 +266,7 @@ public final class Transcriber {
         /// `CMTime` (unused — we call
         /// `finalizeAndFinishThroughEndOfInput` instead).
         let analyzerTask: Task<CMTime?, Swift.Error>
+        /// Optional WAV writer finalized when the recording ends or cancels.
+        let audioWriter: AudioFileWriter?
     }
 }

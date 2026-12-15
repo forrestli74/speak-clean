@@ -65,10 +65,18 @@ final class RecordingCoordinator {
     /// and gates hotkey re-entry. Mutated only on the main actor.
     private(set) var phase: RecordingPhase = .idle
 
+    /// Mirrors `AppConfig.debugMode` so SwiftUI views (menu bar, Settings)
+    /// re-render immediately when debug mode is toggled.
+    private(set) var debugMode: Bool = AppConfig.debugMode
+
     /// Pending post-recording Task (stop → clean → paste). Gates
     /// `startRecording` so a second hotkey press cannot race a still-
     /// running stop task whose `Transcriber.session` hasn't been cleared.
     @ObservationIgnored private var inFlight: Task<Void, Never>?
+
+    /// Active debug artifact folder for the recording currently in progress,
+    /// or `nil` when debug mode is off.
+    @ObservationIgnored private var activeDebugSession: DebugRecordingSession?
 
     /// `NSEvent.addGlobalMonitorForEvents` / `addLocalMonitorForEvents`
     /// handles. Stored so `deinit` can remove them.
@@ -141,12 +149,24 @@ final class RecordingCoordinator {
     /// Manual-recovery action (Reset menu item). Re-runs availability
     /// checks via `AppController.reset()`.
     func reset() async {
+        activeDebugSession = nil
         await controller.reset()
     }
 
     /// Opens `dictionary.txt` in the user's default editor.
     func editDictionary() {
         AppConfig.openDictionary()
+    }
+
+    /// Opens the local debug recordings folder in Finder.
+    func openDebugFolder() {
+        AppConfig.openDebugFolder()
+    }
+
+    /// Persist and publish a debug-mode toggle change.
+    func setDebugMode(_ enabled: Bool) {
+        AppConfig.debugMode = enabled
+        debugMode = enabled
     }
 
     // MARK: - Hotkey
@@ -251,11 +271,41 @@ final class RecordingCoordinator {
     private func startRecording() {
         guard case .ready = controller.state, inFlight == nil, phase == .idle else { return }
         phase = .recording
+
+        let debugSession: DebugRecordingSession?
+        if AppConfig.debugMode {
+            do {
+                debugSession = try DebugRecordingSession.begin(in: AppConfig.debugDir)
+            } catch {
+                print("[debug] could not create debug session folder: \(error.localizedDescription)")
+                debugSession = nil
+            }
+        } else {
+            debugSession = nil
+        }
+        activeDebugSession = debugSession
+
         Task { @MainActor in
             do {
-                try await controller.transcriber.start()
+                try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
             } catch {
                 print("[recording] start failed: \(error)")
+                if let debugSession {
+                    Self.writeDebugMetadata(
+                        to: debugSession,
+                        model: AppConfig.cleanupModel,
+                        dictionary: AppConfig.loadDictionary(),
+                        transcribeMs: nil,
+                        cleanMs: nil,
+                        totalMs: nil,
+                        raw: nil,
+                        cleaned: nil,
+                        error: "Recording start failed: \(error.localizedDescription)"
+                    )
+                }
+                if activeDebugSession?.directoryURL == debugSession?.directoryURL {
+                    activeDebugSession = nil
+                }
                 phase = .idle
                 controller.setState(.notReady(reason: "Recording start failed: \(error.localizedDescription)"))
             }
@@ -274,31 +324,89 @@ final class RecordingCoordinator {
         phase = .processing
 
         let controller = self.controller
+        let debugSession = self.activeDebugSession
+        self.activeDebugSession = nil
+
         inFlight = Task { @MainActor [weak self] in
             defer {
                 self?.inFlight = nil
                 self?.phase = .idle
             }
+            let dictionary = AppConfig.loadDictionary()
+            let model = AppConfig.cleanupModel
+            let apiKey = AppConfig.apiKey
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var raw: String?
+            var transcribeMs: Int?
             do {
-                let t0 = CFAbsoluteTimeGetCurrent()
-                let raw = try await controller.transcriber.stop()
+                let rawTranscript = try await controller.transcriber.stop()
                 let t1 = CFAbsoluteTimeGetCurrent()
-                print("[raw] \(raw.isEmpty ? "(empty)" : raw) — transcribe=\(Self.ms(t1 - t0))ms")
+                let rawElapsedMs = Self.msInt(t1 - t0)
+                raw = rawTranscript
+                transcribeMs = rawElapsedMs
+                print("[raw] \(rawTranscript.isEmpty ? "(empty)" : rawTranscript) — transcribe=\(rawElapsedMs)ms")
+
+                if let debugSession {
+                    do {
+                        try debugSession.saveTranscript(rawTranscript)
+                    } catch {
+                        print("[debug] failed to write transcript.txt: \(error.localizedDescription)")
+                    }
+                }
+
                 let cleaned = try await TextCleaner.clean(
-                    raw,
-                    dictionary: AppConfig.loadDictionary(),
-                    model: AppConfig.cleanupModel,
-                    apiKey: AppConfig.apiKey
+                    rawTranscript,
+                    dictionary: dictionary,
+                    model: model,
+                    apiKey: apiKey
                 )
                 let t2 = CFAbsoluteTimeGetCurrent()
-                print("[cleaned] \(cleaned.isEmpty ? "(empty)" : cleaned) — clean=\(Self.ms(t2 - t1))ms total=\(Self.ms(t2 - t0))ms")
-                if cleaned.isEmpty && !raw.isEmpty {
+                let cleanElapsedMs = Self.msInt(t2 - t1)
+                let totalElapsedMs = Self.msInt(t2 - t0)
+                print("[cleaned] \(cleaned.isEmpty ? "(empty)" : cleaned) — clean=\(cleanElapsedMs)ms total=\(totalElapsedMs)ms")
+
+                if let debugSession {
+                    do {
+                        try debugSession.saveCleaned(cleaned)
+                    } catch {
+                        print("[debug] failed to write cleaned.txt: \(error.localizedDescription)")
+                    }
+                    Self.writeDebugMetadata(
+                        to: debugSession,
+                        model: model,
+                        dictionary: dictionary,
+                        transcribeMs: rawElapsedMs,
+                        cleanMs: cleanElapsedMs,
+                        totalMs: totalElapsedMs,
+                        raw: rawTranscript,
+                        cleaned: cleaned,
+                        error: nil
+                    )
+                    print("[debug] saved session to \(debugSession.directoryURL.path)")
+                }
+
+                if cleaned.isEmpty && !rawTranscript.isEmpty {
                     print("[cleaned] LLM returned empty for non-empty transcript")
                 }
                 if !cleaned.isEmpty {
                     self?.pasteText(cleaned)
                 }
             } catch {
+                let totalElapsedMs = Self.msInt(CFAbsoluteTimeGetCurrent() - t0)
+                if let debugSession {
+                    Self.writeDebugMetadata(
+                        to: debugSession,
+                        model: model,
+                        dictionary: dictionary,
+                        transcribeMs: transcribeMs,
+                        cleanMs: nil,
+                        totalMs: totalElapsedMs,
+                        raw: raw,
+                        cleaned: nil,
+                        error: error.localizedDescription
+                    )
+                    print("[debug] saved partial session (with error) to \(debugSession.directoryURL.path)")
+                }
                 print("[transcription failed] \(error)")
                 controller.setState(.notReady(reason: "Transcription failed: \(error.localizedDescription)"))
             }
@@ -330,8 +438,44 @@ final class RecordingCoordinator {
         }
     }
 
-    /// Seconds → whole-millisecond string, for log formatting.
-    private static func ms(_ seconds: CFAbsoluteTime) -> String {
-        String(Int((seconds * 1000).rounded()))
+    /// Seconds → whole milliseconds, for log formatting and debug metadata.
+    private static func msInt(_ seconds: CFAbsoluteTime) -> Int {
+        Int((seconds * 1000).rounded())
+    }
+
+    /// Best-effort write of `metadata.json` for a debug session; logs any
+    /// disk error without disrupting the dictation pipeline.
+    private static func writeDebugMetadata(
+        to session: DebugRecordingSession,
+        model: String,
+        dictionary: [String],
+        transcribeMs: Int?,
+        cleanMs: Int?,
+        totalMs: Int?,
+        raw: String?,
+        cleaned: String?,
+        error: String?
+    ) {
+        let audioFile = FileManager.default.fileExists(atPath: session.audioURL.path)
+            ? session.audioURL.lastPathComponent
+            : nil
+        let metadata = DebugRecordingSession.Metadata(
+            timestamp: DebugRecordingSession.formatISOTimestamp(session.startedAt),
+            model: model,
+            locale: Locale.current.identifier,
+            dictionary: dictionary,
+            transcribeMs: transcribeMs,
+            cleanMs: cleanMs,
+            totalMs: totalMs,
+            raw: raw,
+            cleaned: cleaned,
+            audioFile: audioFile,
+            error: error
+        )
+        do {
+            try session.saveMetadata(metadata)
+        } catch {
+            print("[debug] failed to write metadata.json: \(error.localizedDescription)")
+        }
     }
 }

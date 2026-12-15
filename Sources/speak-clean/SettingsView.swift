@@ -4,10 +4,12 @@ import SwiftUI
 /// Settings pane with press-to-record Dictate shortcuts (supporting single
 /// modifiers like `Fn` or `Left Cmd`, modifier chords like `Fn + Left Option`,
 /// standard combos, function keys, extra mouse buttons, and multiple bindings),
-/// plus DeepSeek Model, optional API Key override, and "Reset to Defaults".
+/// plus DeepSeek Model, optional API Key override, Debug Mode toggle,
+/// "Open Debug Folder…", and "Reset to Defaults".
 ///
 /// No Save button: shortcuts apply immediately on capture; Model and API Key
-/// commit on Return, loss of focus, or app resign active.
+/// commit on Return, loss of focus, or app resign active; Debug Mode toggles
+/// immediately without re-checking availability.
 ///
 /// The view is instantiated inside the `Settings { ... }` scene in
 /// `SpeakCleanApp.body` and receives the shared `RecordingCoordinator`
@@ -25,8 +27,8 @@ struct SettingsView: View {
     }
 
     /// The app's single coordinator. Used to pause/reinstall hotkey monitors
-    /// during shortcut capture and to trigger an availability re-check after
-    /// a model or API key change.
+    /// during shortcut capture, trigger an availability re-check after a
+    /// model or API key change, and bind the Debug Mode toggle.
     let coordinator: RecordingCoordinator
 
     @State private var slots: [ShortcutSlot] = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
@@ -113,7 +115,18 @@ struct SettingsView: View {
                     }
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Debug Mode", isOn: Binding(
+                    get: { coordinator.debugMode },
+                    set: { coordinator.setDebugMode($0) }
+                ))
+                Text("Saves audio, raw transcript, and cleaned text locally for investigation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             HStack {
+                Button("Open Debug Folder…") { coordinator.openDebugFolder() }
                 Spacer()
                 Button("Reset to Defaults") { resetToDefaults() }
             }
@@ -230,6 +243,7 @@ struct SettingsView: View {
         slots = AppConfig.shortcuts.map { ShortcutSlot(shortcut: $0) }
         modelText = AppConfig.defaultCleanupModel
         apiKeyText = ""
+        coordinator.setDebugMode(AppConfig.defaultDebugMode)
         coordinator.reinstallHotkey()
         Task { await coordinator.reset() }
     }
