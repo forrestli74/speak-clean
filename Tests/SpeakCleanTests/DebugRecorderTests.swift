@@ -190,6 +190,132 @@ struct DebugRecordingSessionTests {
             #expect(decoded.error == "DeepSeek unreachable")
         }
     }
+
+    @Test func prunesExpiredFoldersOlderThanSevenDaysAndKeepsRecentAndUnrelated() throws {
+        try withTempDir { baseDir in
+            let utc = TimeZone(secondsFromGMT: 0)!
+            let sevenDays = DebugRecordingSession.defaultRetentionInterval
+            let now = Date(timeIntervalSince1970: 1_766_000_000)
+
+            // Expired session with metadata.json
+            let expiredWithMeta = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-(sevenDays + 60)),
+                timeZone: utc
+            )
+            try expiredWithMeta.saveMetadata(
+                DebugRecordingSession.Metadata(
+                    timestamp: DebugRecordingSession.formatISOTimestamp(expiredWithMeta.startedAt, timeZone: utc),
+                    model: "deepseek-flash",
+                    locale: "en_US",
+                    dictionary: [],
+                    transcribeMs: 100,
+                    cleanMs: 200,
+                    totalMs: 300,
+                    raw: "old raw",
+                    cleaned: "old cleaned"
+                )
+            )
+
+            // Expired collision-suffixed session without metadata.json (falls back to folder name)
+            let expiredDate = now.addingTimeInterval(-(sevenDays + 120))
+            let expiredNoMeta1 = try DebugRecordingSession.begin(in: baseDir, now: expiredDate, timeZone: utc)
+            let expiredNoMeta2 = try DebugRecordingSession.begin(in: baseDir, now: expiredDate, timeZone: utc)
+
+            // Boundary session (exactly 7 days old — kept)
+            let boundarySession = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-sevenDays),
+                timeZone: utc
+            )
+
+            // Recent session (kept)
+            let recentSession = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-3600),
+                timeZone: utc
+            )
+
+            // Unrelated directory and file inside Debug/ must not be deleted
+            let unrelatedDir = baseDir.appendingPathComponent("saved-investigation", isDirectory: true)
+            try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+            let unrelatedFile = baseDir.appendingPathComponent("notes.txt")
+            try Data("keep".utf8).write(to: unrelatedFile)
+
+            let removedCount = DebugRecordingSession.pruneExpired(in: baseDir, now: now, timeZone: utc)
+
+            #expect(removedCount == 3)
+            #expect(!FileManager.default.fileExists(atPath: expiredWithMeta.directoryURL.path))
+            #expect(!FileManager.default.fileExists(atPath: expiredNoMeta1.directoryURL.path))
+            #expect(!FileManager.default.fileExists(atPath: expiredNoMeta2.directoryURL.path))
+            #expect(FileManager.default.fileExists(atPath: boundarySession.directoryURL.path))
+            #expect(FileManager.default.fileExists(atPath: recentSession.directoryURL.path))
+            #expect(FileManager.default.fileExists(atPath: unrelatedDir.path))
+            #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
+        }
+    }
+
+    @Test func pruneExpiredReturnsZeroWhenDirectoryMissing() throws {
+        try withTempDir { baseDir in
+            #expect(DebugRecordingSession.pruneExpired(in: baseDir) == 0)
+            #expect(!FileManager.default.fileExists(atPath: baseDir.path))
+        }
+    }
+
+    @Test func loadsRecentTranscriptionsFromDebugFolders() throws {
+        try withTempDir { baseDir in
+            let utc = TimeZone(secondsFromGMT: 0)!
+            let sevenDays = DebugRecordingSession.defaultRetentionInterval
+            let now = Date(timeIntervalSince1970: 1_766_000_000)
+
+            // Expired session (excluded)
+            let expired = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-(sevenDays + 10)),
+                timeZone: utc
+            )
+            try expired.saveCleaned("Expired text")
+
+            // Recent session using metadata.json
+            let recentMeta = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-120),
+                timeZone: utc
+            )
+            try recentMeta.saveMetadata(
+                DebugRecordingSession.Metadata(
+                    timestamp: DebugRecordingSession.formatISOTimestamp(recentMeta.startedAt, timeZone: utc),
+                    model: "deepseek-flash",
+                    locale: "en_US",
+                    dictionary: [],
+                    transcribeMs: 50,
+                    cleanMs: 100,
+                    totalMs: 150,
+                    raw: "uh newer text",
+                    cleaned: "Newer text"
+                )
+            )
+
+            // Recent session with only cleaned.txt (no metadata.json)
+            let recentFileOnly = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-600),
+                timeZone: utc
+            )
+            try recentFileOnly.saveCleaned("Older recent text")
+
+            // Recent failed session (no cleaned text — excluded)
+            let recentFailed = try DebugRecordingSession.begin(
+                in: baseDir,
+                now: now.addingTimeInterval(-30),
+                timeZone: utc
+            )
+            try recentFailed.saveTranscript("raw only")
+
+            let loaded = DebugRecordingSession.loadRecentTranscriptions(in: baseDir, now: now, timeZone: utc)
+            #expect(loaded.map(\.text) == ["Newer text", "Older recent text"])
+        }
+    }
 }
 
 @Suite("AppConfig debug mode")

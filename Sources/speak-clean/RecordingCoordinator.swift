@@ -65,9 +65,16 @@ final class RecordingCoordinator {
     /// and gates hotkey re-entry. Mutated only on the main actor.
     private(set) var phase: RecordingPhase = .idle
 
-    /// Mirrors `AppConfig.debugMode` so SwiftUI views (menu bar, Settings)
-    /// re-render immediately when debug mode is toggled.
+    /// Mirrors `AppConfig.debugMode` so Settings re-renders immediately
+    /// when debug mode is toggled.
     private(set) var debugMode: Bool = AppConfig.debugMode
+
+    /// Recent final transcriptions (last 7 days, newest first) shown in
+    /// the Settings Transcriptions tab.
+    private(set) var transcriptions: [TranscriptionEntry] = []
+
+    /// Persistent store backing `transcriptions`.
+    @ObservationIgnored private let historyStore = TranscriptionHistoryStore(fileURL: AppConfig.historyURL)
 
     /// Pending post-recording Task (stop → clean → paste). Gates
     /// `startRecording` so a second hotkey press cannot race a still-
@@ -142,6 +149,7 @@ final class RecordingCoordinator {
     func bootstrap() async {
         guard !bootstrapped else { return }
         bootstrapped = true
+        pruneAndLoadHistory()
         installHotkey()
         await controller.reset()
     }
@@ -158,9 +166,47 @@ final class RecordingCoordinator {
         AppConfig.openDictionary()
     }
 
-    /// Opens the local debug recordings folder in Finder.
+    /// Opens the local debug recordings folder in Finder, pruning any
+    /// expired (>7 days old) debug sessions first.
     func openDebugFolder() {
+        DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
         AppConfig.openDebugFolder()
+    }
+
+    /// Prune expired entries (>7 days old) from both transcription history
+    /// and debug recordings, and refresh `transcriptions`.
+    func refreshTranscriptions() {
+        DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
+        transcriptions = historyStore.load()
+    }
+
+    /// Copy a past transcription onto the general pasteboard without
+    /// restoring the previous clipboard contents.
+    func copyTranscription(_ entry: TranscriptionEntry) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(entry.text, forType: .string)
+    }
+
+    /// Run startup retention cleanup for debug folders and transcription
+    /// history, seeding `history.json` once from recent debug folders if
+    /// no history file exists yet.
+    private func pruneAndLoadHistory() {
+        DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
+        if !FileManager.default.fileExists(atPath: historyStore.fileURL.path) {
+            let seeded = DebugRecordingSession.loadRecentTranscriptions(in: AppConfig.debugDir)
+            if !seeded.isEmpty {
+                do {
+                    transcriptions = try historyStore.save(seeded)
+                    return
+                } catch {
+                    print("[history] failed to migrate recent debug transcriptions: \(error.localizedDescription)")
+                    transcriptions = seeded
+                    return
+                }
+            }
+        }
+        transcriptions = historyStore.load()
     }
 
     /// Persist and publish a debug-mode toggle change.
@@ -274,6 +320,7 @@ final class RecordingCoordinator {
 
         let debugSession: DebugRecordingSession?
         if AppConfig.debugMode {
+            DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
             do {
                 debugSession = try DebugRecordingSession.begin(in: AppConfig.debugDir)
             } catch {
@@ -389,6 +436,7 @@ final class RecordingCoordinator {
                     print("[cleaned] LLM returned empty for non-empty transcript")
                 }
                 if !cleaned.isEmpty {
+                    self?.recordTranscription(cleaned)
                     self?.pasteText(cleaned)
                 }
             } catch {
@@ -410,6 +458,18 @@ final class RecordingCoordinator {
                 print("[transcription failed] \(error)")
                 controller.setState(.notReady(reason: "Transcription failed: \(error.localizedDescription)"))
             }
+        }
+    }
+
+    /// Append a completed transcription to history and publish the updated list.
+    private func recordTranscription(_ text: String) {
+        do {
+            transcriptions = try historyStore.append(text)
+        } catch {
+            print("[history] failed to save transcription: \(error.localizedDescription)")
+            transcriptions = TranscriptionHistoryStore.prune(
+                [TranscriptionEntry(text: text)] + transcriptions
+            )
         }
     }
 

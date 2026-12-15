@@ -46,7 +46,7 @@ Enable **Debug Mode** in **Settings…** (or via `defaults write local.speakclea
 - `cleaned.txt` — cleaned output returned by DeepSeek
 - `metadata.json` — model, locale, dictionary, timings, raw/cleaned text, and any error
 
-Click **Open Debug Folder…** in Settings or the menu bar to inspect recordings in Finder.
+Click **Open Debug Folder…** in **Settings…** to inspect recordings in Finder. Debug folders and transcription history entries older than 7 days are automatically removed.
 
 ## Development
 
