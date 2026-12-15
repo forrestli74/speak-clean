@@ -24,9 +24,9 @@ macOS 26+, Apple Silicon, and a DeepSeek API key (`DEEPSEEK_API_KEY`).
 
 ## How it works
 
-Press the configured shortcut (default: `option+space`) to start recording. macOS captures microphone audio and streams it through Apple's on-device `SpeechAnalyzer`. Press the shortcut again to stop — the raw transcript is sent to DeepSeek (`deepseek-flash`, non-thinking mode) for filler-word, self-correction, punctuation, and list cleanup, then pasted into whatever app has focus.
+Press the configured shortcut (default: `option+space`) to start recording. macOS captures microphone audio and transcribes it using either Apple's on-device `SpeechAnalyzer` (default) or Alibaba DashScope's `Qwen-Audio-3.1-ASR-Flash` (selectable in **Settings…**). Press the shortcut again to stop — the raw transcript is sent to DeepSeek (`deepseek-flash`, non-thinking mode) for filler-word, self-correction, punctuation, and list cleanup, then pasted into whatever app has focus.
 
-All speech recognition runs on-device; only the text transcript is sent to DeepSeek for cleanup.
+When using Apple `SpeechAnalyzer`, all speech recognition runs on-device and only the text transcript is sent to DeepSeek for cleanup. When using `Qwen-Audio-3.1-ASR-Flash`, recorded audio is sent to your configured DashScope endpoint (requires `~/.dashscope/api_key`, `DASHSCOPE_API_KEY` in `~/.env`, or Settings).
 
 ## Setup
 
