@@ -6,8 +6,8 @@ import SwiftUI
 /// - **General**: press-to-record Dictate shortcuts (supporting single modifiers
 ///   like `Fn` or `Left Cmd`, modifier chords like `Fn + Left Option`, standard
 ///   combos, function keys, extra mouse buttons, and multiple bindings),
-///   Speech-to-Text engine selection (Apple SpeechAnalyzer vs
-///   Qwen-Audio-3.1-ASR-Flash), DeepSeek Cleanup Model, optional API Key
+///   Speech-to-Text engine selection (Apple SpeechAnalyzer, Qwen-Audio-3.1-ASR-Flash,
+///   or local Qwen3-ASR 1.7B), DeepSeek Cleanup Model, optional API Key
 ///   overrides, Debug Mode toggle, "Open Debug Folder…", and
 ///   "Reset to Defaults".
 /// - **Transcriptions**: scrollable history of final transcriptions from the
@@ -221,6 +221,13 @@ struct SettingsView: View {
                         if isFocused { cancelRecording() }
                         if wasFocused && !isFocused { commitDashScopeKey() }
                     }
+                }
+
+                if sttProvider == .qwen3ASRLocal {
+                    Text("Runs Qwen3-ASR 1.7B locally with a warm llama-server. Model folder: \(Qwen3LocalASRConfiguration.modelDirectory().path). Uses about 1 GB RAM while selected.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

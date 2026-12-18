@@ -5,8 +5,11 @@ import Foundation
 public enum STTProvider: String, CaseIterable, Codable, Sendable, Identifiable {
     /// Apple's on-device `SpeechAnalyzer` + `DictationTranscriber`.
     case appleNative = "apple-native"
-    /// Alibaba Cloud Model Studio (DashScope) `qwen-audio-3.1-asr-flash`.
+    /// Alibaba Cloud Model Studio (DashScope) `qwen-audio-3.1-asr-flash-streaming`.
+    /// Keeps the legacy raw value so existing saved preferences keep working.
     case qwenASRFlash = "qwen-audio-3.1-asr-flash"
+    /// Local `Qwen3-ASR 1.7B` GGUF served by a warm `llama-server`.
+    case qwen3ASRLocal = "qwen3-asr-1.7b-local"
 
     public var id: String { rawValue }
 
@@ -16,6 +19,8 @@ public enum STTProvider: String, CaseIterable, Codable, Sendable, Identifiable {
             return "Apple SpeechAnalyzer (On-Device)"
         case .qwenASRFlash:
             return "Qwen-Audio-3.1-ASR-Flash"
+        case .qwen3ASRLocal:
+            return "Qwen3-ASR 1.7B (Local)"
         }
     }
 }
@@ -49,17 +54,17 @@ public enum DashScopeEndpointPreset: Equatable, Sendable {
     }
 }
 
-/// Stateless HTTP client for Alibaba Cloud DashScope's OpenAI-compatible
-/// `qwen-audio-3.1-asr-flash` speech recognition API.
+/// Stateless client helpers for Alibaba Cloud DashScope's real-time
+/// `qwen-audio-3.1-asr-flash-streaming` WebSocket API.
 ///
 /// Authenticates via `DASHSCOPE_API_KEY` (resolved in order: explicit override
-/// from Settings → process environment → `~/.env`).
+/// from Settings → process environment → `~/.dashscope/api_key` → `~/.env`).
 public enum QwenASRClient {
 
-    /// Default DashScope model ID for short-audio speech recognition.
-    public static let defaultModel = "qwen-audio-3.1-asr-flash"
+    /// Default DashScope model ID for real-time short-audio speech recognition.
+    public static let defaultModel = "qwen-audio-3.1-asr-flash-streaming"
 
-    /// Default OpenAI-compatible DashScope base URL (China / Beijing).
+    /// Default DashScope base URL (China / Beijing).
     /// International accounts use `DashScopeEndpointPreset.internationalBaseURL`.
     public static let defaultBaseURL = DashScopeEndpointPreset.chinaBaseURL
 
@@ -134,7 +139,7 @@ public enum QwenASRClient {
         return nil
     }
 
-    /// Resolve the DashScope OpenAI-compatible base URL from:
+    /// Resolve the DashScope HTTP base URL from:
     /// 1. `override` (e.g. a non-empty URL saved in Settings),
     /// 2. `environment["DASHSCOPE_BASE_URL"]`,
     /// 3. `DASHSCOPE_BASE_URL=...` in `dotEnvURL` (default `~/.env`),
@@ -156,16 +161,6 @@ public enum QwenASRClient {
         return defaultBaseURL
     }
 
-    /// Build the `/chat/completions` URL for a given base URL.
-    public static func chatCompletionsURL(baseURL: String) -> URL? {
-        let normalized = normalizeBaseURL(baseURL)
-        guard !normalized.isEmpty else { return nil }
-        if normalized.hasSuffix("/chat/completions") {
-            return URL(string: normalized)
-        }
-        return URL(string: "\(normalized)/chat/completions")
-    }
-
     /// Build the `/models` URL for a given base URL.
     public static func modelsURL(baseURL: String) -> URL? {
         let normalized = normalizeBaseURL(baseURL)
@@ -177,101 +172,78 @@ public enum QwenASRClient {
         return URL(string: "\(normalized)/models")
     }
 
-    /// Build the JSON request body for `qwen-audio-3.1-asr-flash`.
-    /// Exposed internally so unit tests can inspect exact wire payload shape.
-    static func buildRequestBody(
-        wavData: Data,
-        dictionary: [String],
-        model: String = defaultModel
-    ) throws -> Data {
-        let dataURI = "data:audio/wav;base64,\(wavData.base64EncodedString())"
-        var messages: [ASRMessage] = []
-
-        let contextTerms = dictionary
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if !contextTerms.isEmpty {
-            messages.append(.system(contextTerms.joined(separator: ", ")))
+    /// Map an HTTP OpenAI-compatible base URL (or a full `ws(s)://.../api-ws/...`
+    /// endpoint) to the DashScope real-time inference WebSocket URL.
+    public static func streamingWebSocketURL(baseURL: String) -> URL? {
+        let normalized = normalizeBaseURL(baseURL)
+        guard !normalized.isEmpty, let components = URLComponents(string: normalized) else {
+            return nil
         }
-        messages.append(.userAudio(dataURI: dataURI))
-
-        let payload = ASRRequest(
-            model: model,
-            messages: messages,
-            stream: false,
-            asrOptions: .init(enableITN: true)
-        )
-        return try JSONEncoder().encode(payload)
+        let scheme = components.scheme?.lowercased() ?? ""
+        if scheme == "ws" || scheme == "wss" {
+            if components.path.contains("/api-ws/") {
+                return components.url
+            }
+            guard let host = components.host else { return nil }
+            var out = URLComponents()
+            out.scheme = scheme
+            out.host = host
+            out.port = components.port
+            out.path = "/api-ws/v1/inference"
+            return out.url
+        }
+        guard let host = components.host, scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        var out = URLComponents()
+        out.scheme = scheme == "http" ? "ws" : "wss"
+        out.host = host
+        out.port = components.port
+        out.path = "/api-ws/v1/inference"
+        return out.url
     }
 
-    /// Transcribe 16-bit PCM WAV bytes through DashScope `qwen-audio-3.1-asr-flash`.
-    public static func transcribe(
-        wavData: Data,
-        dictionary: [String],
+    /// Build the `run-task` JSON frame for a streaming recognition task.
+    /// Dictionary entries become DashScope instant hotwords.
+    static func buildRunTaskRequest(
+        taskID: String,
         model: String = defaultModel,
-        apiKey: String? = nil,
-        baseURL: String? = nil,
-        session: URLSession = .shared
-    ) async throws -> String {
-        guard !wavData.isEmpty else { return "" }
+        dictionary: [String]
+    ) throws -> Data {
+        let terms = dictionary
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let vocabulary: [String: Int]? = terms.isEmpty
+            ? nil
+            : Dictionary(uniqueKeysWithValues: terms.map { ($0, 5) })
 
-        guard let resolvedKey = resolveAPIKey(override: apiKey) else {
-            throw ASRError(
-                reason: "DashScope API key missing. Add ~/.dashscope/api_key, DASHSCOPE_API_KEY in ~/.env, or Settings."
+        let envelope = RunTaskEnvelope(
+            header: .init(action: "run-task", taskID: taskID, streaming: "duplex"),
+            payload: .init(
+                taskGroup: "audio",
+                task: "asr",
+                function: "recognition",
+                model: model,
+                parameters: .init(
+                    format: "pcm",
+                    sampleRate: 16_000,
+                    vadModel: "near_meeting_16k",
+                    maxSentenceSilence: 500,
+                    vocabulary: vocabulary
+                ),
+                input: .init()
             )
-        }
+        )
+        return try JSONEncoder().encode(envelope)
+    }
 
-        let effectiveBase = resolveBaseURL(override: baseURL)
-        guard let url = chatCompletionsURL(baseURL: effectiveBase) else {
-            throw ASRError(reason: "Invalid DashScope base URL: \(effectiveBase)")
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try buildRequestBody(wavData: wavData, dictionary: dictionary, model: model)
-        request.timeoutInterval = 60
-
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw ASRError(
-                reason: "DashScope unreachable — check your internet connection (\(error.localizedDescription))"
-            )
-        }
-        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
-
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
-        let decoded = try? JSONDecoder().decode(ASRResponse.self, from: data)
-
-        guard statusCode == 200 else {
-            if statusCode == 401 || statusCode == 403 {
-                throw ASRError(
-                    reason: "DashScope API key rejected (HTTP \(statusCode)). Check DASHSCOPE_API_KEY and region endpoint."
-                )
-            }
-            if let apiMsg = decoded?.error?.message, !apiMsg.isEmpty {
-                throw ASRError(reason: "DashScope error (HTTP \(statusCode)): \(apiMsg)")
-            }
-            throw ASRError(reason: "DashScope returned HTTP \(statusCode)")
-        }
-
-        guard let decoded else {
-            throw ASRError(reason: "DashScope returned unreadable response")
-        }
-        if let apiMsg = decoded.error?.message, !apiMsg.isEmpty {
-            throw ASRError(reason: "DashScope error: \(apiMsg)")
-        }
-
-        let transcript = (decoded.choices?.first?.message.content ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let audioKB = Int((Double(wavData.count) / 1024.0).rounded())
-        print("[qwen-asr] model=\(model) latency=\(elapsedMs)ms audio=\(audioKB)KB chars=\(transcript.count)")
-        return transcript
+    /// Build the `finish-task` JSON frame sent after the last audio chunk.
+    static func buildFinishTaskRequest(taskID: String) throws -> Data {
+        let envelope = FinishTaskEnvelope(
+            header: .init(action: "finish-task", taskID: taskID, streaming: "duplex"),
+            payload: .init(input: .init())
+        )
+        return try JSONEncoder().encode(envelope)
     }
 
     // MARK: - Helpers
@@ -306,291 +278,364 @@ public enum QwenASRClient {
         public var errorDescription: String? { reason }
     }
 
-    private struct ASRRequest: Encodable {
-        let model: String
-        let messages: [ASRMessage]
-        let stream: Bool
-        let asrOptions: ASROptions
+    private struct RunTaskEnvelope: Encodable {
+        let header: Header
+        let payload: Payload
 
-        enum CodingKeys: String, CodingKey {
-            case model
-            case messages
-            case stream
-            case asrOptions = "asr_options"
-        }
-
-        struct ASROptions: Encodable {
-            let enableITN: Bool
+        struct Header: Encodable {
+            let action: String
+            let taskID: String
+            let streaming: String
 
             enum CodingKeys: String, CodingKey {
-                case enableITN = "enable_itn"
+                case action
+                case taskID = "task_id"
+                case streaming
             }
         }
-    }
 
-    private enum ASRMessage: Encodable {
-        case system(String)
-        case userAudio(dataURI: String)
-
-        enum CodingKeys: String, CodingKey {
-            case role
-            case content
-        }
-
-        struct ContentPart: Encodable {
-            let type: String
-            let inputAudio: InputAudio
+        struct Payload: Encodable {
+            let taskGroup: String
+            let task: String
+            let function: String
+            let model: String
+            let parameters: Parameters
+            let input: Input
 
             enum CodingKeys: String, CodingKey {
-                case type
-                case inputAudio = "input_audio"
-            }
-
-            struct InputAudio: Encodable {
-                let data: String
+                case taskGroup = "task_group"
+                case task, function, model, parameters, input
             }
         }
 
-        func encode(to encoder: Encoder) throws {
-            var container = encoder.container(keyedBy: CodingKeys.self)
-            switch self {
-            case .system(let text):
-                try container.encode("system", forKey: .role)
-                try container.encode(text, forKey: .content)
-            case .userAudio(let dataURI):
-                try container.encode("user", forKey: .role)
-                let part = ContentPart(type: "input_audio", inputAudio: .init(data: dataURI))
-                try container.encode([part], forKey: .content)
+        struct Parameters: Encodable {
+            let format: String
+            let sampleRate: Int
+            let vadModel: String
+            let maxSentenceSilence: Int
+            let vocabulary: [String: Int]?
+
+            enum CodingKeys: String, CodingKey {
+                case format
+                case sampleRate = "sample_rate"
+                case vadModel = "vad_model"
+                case maxSentenceSilence = "max_sentence_silence"
+                case vocabulary
             }
         }
+
+        struct Input: Encodable {}
     }
 
-    private struct ASRResponse: Decodable {
-        let choices: [Choice]?
-        let error: APIError?
+    private struct FinishTaskEnvelope: Encodable {
+        let header: Header
+        let payload: Payload
 
-        struct Choice: Decodable {
-            let message: Message
+        struct Header: Encodable {
+            let action: String
+            let taskID: String
+            let streaming: String
 
-            struct Message: Decodable {
-                let content: String?
+            enum CodingKeys: String, CodingKey {
+                case action
+                case taskID = "task_id"
+                case streaming
             }
         }
 
-        struct APIError: Decodable {
-            let message: String?
+        struct Payload: Encodable {
+            let input: Input
         }
+
+        struct Input: Encodable {}
     }
 }
 
-/// Microphone recorder backed by `AVAudioEngine` that writes 16 kHz mono 16-bit
-/// PCM WAV audio and transcribes it on `stop(...)` via `QwenASRClient`.
+// MARK: - Server events
+
+/// Decoded DashScope streaming server event (only the fields the app uses).
+struct QwenASRServerEvent: Decodable, Sendable {
+    let header: Header?
+    let payload: Payload?
+
+    struct Header: Decodable, Sendable {
+        let event: String?
+        let errorMessage: String?
+        let errorCode: String?
+
+        enum CodingKeys: String, CodingKey {
+            case event
+            case errorMessage = "error_message"
+            case errorCode = "error_code"
+        }
+    }
+
+    struct Payload: Decodable, Sendable {
+        let output: Output?
+        let message: String?
+
+        struct Output: Decodable, Sendable {
+            let sentence: Sentence?
+        }
+
+        struct Sentence: Decodable, Sendable {
+            let sentenceID: Int?
+            let text: String?
+            let sentenceEnd: Bool?
+            let heartbeat: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case sentenceID = "sentence_id"
+                case text
+                case sentenceEnd = "sentence_end"
+                case heartbeat
+            }
+        }
+    }
+
+    var errorDescription: String? {
+        let message = header?.errorMessage ?? payload?.message
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty { return trimmed }
+        return header?.errorCode
+    }
+}
+
+/// Collects finalized sentence text from `result-generated` events.
+actor QwenASRTranscriptAccumulator {
+    private var finals: [Int: String] = [:]
+    private var anonymous: [String] = []
+
+    func record(sentenceID: Int?, text: String) {
+        if let sentenceID {
+            finals[sentenceID] = text
+        } else {
+            anonymous.append(text)
+        }
+    }
+
+    func transcript() -> String {
+        let ordered = finals.keys.sorted().map { finals[$0] ?? "" } + anonymous
+        return ordered.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Microphone recorder backed by `AVAudioEngine` that streams 16 kHz mono
+/// PCM chunks over DashScope's real-time WebSocket API while the user speaks.
+/// Results are ready immediately after `stop()` sends `finish-task`.
 @MainActor
 public final class QwenASRTranscriber {
-    public struct Error: LocalizedError {
+    public struct Error: LocalizedError, Sendable {
         public let reason: String
         public var errorDescription: String? { reason }
     }
-
-    private static let targetSampleRate: Double = 16_000
 
     private var session: Session?
 
     public init() {}
 
-    /// Begin capturing microphone audio to a 16 kHz mono WAV file.
-    /// When `audioOutputURL` is provided (debug mode), writes directly to that
-    /// path and keeps the file after `stop(...)`; otherwise uses a temporary
-    /// file that is cleaned up after transcription.
-    public func start(audioOutputURL: URL? = nil) async throws {
+    /// Begin capturing audio and open the streaming recognition task.
+    ///
+    /// The audio engine starts before the WebSocket handshake completes, so
+    /// the first few hundred milliseconds of speech are buffered and sent as
+    /// soon as the server responds with `task-started`.
+    public func start(
+        audioOutputURL: URL? = nil,
+        dictionary: [String] = [],
+        model: String = QwenASRClient.defaultModel,
+        apiKey: String? = nil,
+        baseURL: String? = nil
+    ) async throws {
         guard session == nil else {
             throw Error(reason: "Recording already in progress")
         }
 
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Self.targetSampleRate,
-            channels: 1,
-            interleaved: true
-        ) else {
-            throw Error(reason: "Could not create 16 kHz PCM audio format")
+        guard let resolvedKey = QwenASRClient.resolveAPIKey(override: apiKey) else {
+            throw Error(reason: "DashScope API key missing. Add ~/.dashscope/api_key, DASHSCOPE_API_KEY in ~/.env, or Settings.")
+        }
+        let resolvedBase = QwenASRClient.resolveBaseURL(override: baseURL)
+        guard let wsURL = QwenASRClient.streamingWebSocketURL(baseURL: resolvedBase) else {
+            throw Error(reason: "Invalid DashScope base URL: \(resolvedBase)")
         }
 
-        let isTemporary: Bool
-        let recordingURL: URL
-        if let audioOutputURL {
-            recordingURL = audioOutputURL
-            isTemporary = false
-        } else {
-            recordingURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("speakclean-qwen-\(UUID().uuidString).wav")
-            isTemporary = true
-        }
-
-        let engine = AVAudioEngine()
-        let hwFormat = engine.inputNode.outputFormat(forBus: 0)
-        guard let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-            throw Error(reason: "Could not build audio converter \(hwFormat) → \(targetFormat)")
-        }
-
-        let audioWriter: AudioFileWriter
+        let (chunks, continuation) = AsyncStream<Data>.makeStream()
+        let capture: Microphone16kCapture
         do {
-            audioWriter = try AudioFileWriter(url: recordingURL, format: targetFormat)
+            capture = try Microphone16kCapture(
+                fileURL: audioOutputURL,
+                onPCM: { data in continuation.yield(data) }
+            )
+            try capture.start()
         } catch {
-            throw Error(reason: "Could not open audio recorder: \(error.localizedDescription)")
+            continuation.finish()
+            throw Error(reason: error.localizedDescription)
         }
 
-        let bridge = TapBridge(
-            converter: converter,
-            targetFormat: targetFormat,
-            hwFormat: hwFormat,
-            audioWriter: audioWriter
-        )
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { @Sendable buffer, _ in
-            bridge.handle(buffer: buffer)
-        }
-
+        let taskID = UUID().uuidString
+        var socket: URLSessionWebSocketTask?
         do {
-            try engine.start()
-        } catch {
-            engine.inputNode.removeTap(onBus: 0)
-            audioWriter.finish()
-            if isTemporary {
-                try? FileManager.default.removeItem(at: recordingURL)
+            var request = URLRequest(url: wsURL)
+            request.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
+            let ws = URLSession.shared.webSocketTask(with: request)
+            ws.resume()
+            socket = ws
+
+            let runTaskData = try QwenASRClient.buildRunTaskRequest(
+                taskID: taskID,
+                model: model,
+                dictionary: dictionary
+            )
+            try await ws.send(.string(String(decoding: runTaskData, as: UTF8.self)))
+
+            let firstEvent = try await Self.receiveEvent(from: ws, timeoutSeconds: 15)
+            guard firstEvent.header?.event == "task-started" else {
+                throw Error(reason: firstEvent.errorDescription ?? "DashScope streaming task failed to start")
             }
-            throw Error(reason: "Audio engine failed: \(error.localizedDescription)")
-        }
 
-        session = Session(
-            engine: engine,
-            audioWriter: audioWriter,
-            bridge: bridge,
-            recordingURL: recordingURL,
-            isTemporary: isTemporary
-        )
+            let accumulator = QwenASRTranscriptAccumulator()
+            let finishData = try QwenASRClient.buildFinishTaskRequest(taskID: taskID)
+            let finishString = String(decoding: finishData, as: UTF8.self)
+
+            let senderTask: Task<Void, any Swift.Error> = Task {
+                for await chunk in chunks {
+                    try Task.checkCancellation()
+                    try await ws.send(.data(chunk))
+                }
+                try Task.checkCancellation()
+                try await ws.send(.string(finishString))
+            }
+
+            let receiverTask: Task<Void, any Swift.Error> = Task {
+                while true {
+                    try Task.checkCancellation()
+                    let event = try await Self.receiveEvent(from: ws, timeoutSeconds: nil)
+                    switch event.header?.event ?? "" {
+                    case "result-generated":
+                        if let sentence = event.payload?.output?.sentence,
+                           sentence.sentenceEnd == true,
+                           sentence.heartbeat != true,
+                           let text = sentence.text {
+                            await accumulator.record(sentenceID: sentence.sentenceID, text: text)
+                        }
+                    case "task-finished":
+                        return
+                    case "task-failed":
+                        throw Error(reason: event.errorDescription ?? "DashScope streaming task failed")
+                    default:
+                        break
+                    }
+                }
+            }
+
+            session = Session(
+                capture: capture,
+                socket: ws,
+                chunkContinuation: continuation,
+                senderTask: senderTask,
+                receiverTask: receiverTask,
+                accumulator: accumulator
+            )
+        } catch {
+            capture.stop()
+            continuation.finish()
+            socket?.cancel(with: .goingAway, reason: nil)
+            if let error = error as? Error { throw error }
+            throw Error(reason: error.localizedDescription)
+        }
     }
 
-    /// Stop recording, flush the WAV file, and transcribe it with DashScope.
-    public func stop(
-        dictionary: [String],
-        model: String = QwenASRClient.defaultModel,
-        apiKey: String? = nil,
-        baseURL: String? = nil
-    ) async throws -> String {
+    /// Stop recording, flush the audio stream with `finish-task`, and wait
+    /// for the final streaming results.
+    public func stop() async throws -> String {
         guard let s = session else {
             throw Error(reason: "No recording in progress")
         }
-        defer {
-            session = nil
-            if s.isTemporary {
-                try? FileManager.default.removeItem(at: s.recordingURL)
-            }
-        }
+        defer { session = nil }
 
-        s.engine.inputNode.removeTap(onBus: 0)
-        s.engine.stop()
-        s.audioWriter.finish()
+        s.capture.stop()
+        s.chunkContinuation.finish()
 
-        guard s.bridge.capturedFrames > 0 else { return "" }
-
-        let wavData: Data
+        var senderError: (any Swift.Error)?
         do {
-            wavData = try Data(contentsOf: s.recordingURL)
+            try await s.senderTask.value
         } catch {
-            throw Error(reason: "Could not read recorded audio: \(error.localizedDescription)")
+            senderError = error
+        }
+        if let senderError {
+            s.socket.cancel(with: .goingAway, reason: nil)
+            s.receiverTask.cancel()
+            throw Error(reason: senderError.localizedDescription)
         }
 
-        // Standard WAV header is 44 bytes; skip empty files.
-        guard wavData.count > 44 else { return "" }
-
-        return try await QwenASRClient.transcribe(
-            wavData: wavData,
-            dictionary: dictionary,
-            model: model,
-            apiKey: apiKey,
-            baseURL: baseURL
-        )
+        do {
+            try await s.receiverTask.value
+        } catch {
+            s.socket.cancel(with: .goingAway, reason: nil)
+            if let error = error as? Error { throw error }
+            throw Error(reason: error.localizedDescription)
+        }
+        s.socket.cancel(with: .normalClosure, reason: nil)
+        return await s.accumulator.transcript()
     }
 
-    /// Abort the active recording without uploading audio.
+    /// Abort the active recording without waiting for transcription.
     public func cancel() {
         guard let s = session else { return }
-        defer {
-            session = nil
-            if s.isTemporary {
-                try? FileManager.default.removeItem(at: s.recordingURL)
-            }
-        }
-
-        s.engine.inputNode.removeTap(onBus: 0)
-        s.engine.stop()
-        s.audioWriter.finish()
+        session = nil
+        s.capture.stop()
+        s.chunkContinuation.finish()
+        s.senderTask.cancel()
+        s.receiverTask.cancel()
+        s.socket.cancel(with: .goingAway, reason: nil)
     }
 
     // MARK: - Private
 
-    private final class TapBridge: @unchecked Sendable {
-        let converter: AVAudioConverter
-        let targetFormat: AVAudioFormat
-        let hwFormat: AVAudioFormat
-        let audioWriter: AudioFileWriter
-        private let lock = NSLock()
-        private var _capturedFrames: Int64 = 0
-
-        var capturedFrames: Int64 {
-            lock.lock()
-            defer { lock.unlock() }
-            return _capturedFrames
-        }
-
-        init(
-            converter: AVAudioConverter,
-            targetFormat: AVAudioFormat,
-            hwFormat: AVAudioFormat,
-            audioWriter: AudioFileWriter
-        ) {
-            self.converter = converter
-            self.targetFormat = targetFormat
-            self.hwFormat = hwFormat
-            self.audioWriter = audioWriter
-        }
-
-        private final class OnceBox: @unchecked Sendable {
-            var provided = false
-        }
-
-        func handle(buffer: AVAudioPCMBuffer) {
-            let ratio = targetFormat.sampleRate / hwFormat.sampleRate
-            let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 512
-            guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-                return
+    private static func receiveEvent(
+        from socket: URLSessionWebSocketTask,
+        timeoutSeconds: Double?
+    ) async throws -> QwenASRServerEvent {
+        @Sendable func receiveOnce() async throws -> QwenASRServerEvent {
+            let message = try await socket.receive()
+            let data: Data
+            switch message {
+            case .string(let text):
+                data = Data(text.utf8)
+            case .data(let payload):
+                data = payload
+            @unknown default:
+                throw Error(reason: "Unsupported DashScope WebSocket message")
             }
-            let once = OnceBox()
-            var err: NSError?
-            // Keep converter resampler filter state alive across tap callbacks.
-            _ = converter.convert(to: out, error: &err) { _, statusPtr in
-                if once.provided {
-                    statusPtr.pointee = .noDataNow
-                    return nil
+            do {
+                return try JSONDecoder().decode(QwenASRServerEvent.self, from: data)
+            } catch {
+                throw Error(reason: "Unreadable DashScope streaming response")
+            }
+        }
+
+        if let timeoutSeconds {
+            return try await withThrowingTaskGroup(of: QwenASRServerEvent.self) { group in
+                group.addTask { try await receiveOnce() }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    throw Error(reason: "DashScope streaming timed out")
                 }
-                once.provided = true
-                statusPtr.pointee = .haveData
-                return buffer
-            }
-            if err == nil && out.frameLength > 0 {
-                lock.lock()
-                _capturedFrames += Int64(out.frameLength)
-                lock.unlock()
-                audioWriter.write(out)
+                guard let result = try await group.next() else {
+                    throw Error(reason: "DashScope streaming timed out")
+                }
+                group.cancelAll()
+                return result
             }
         }
+        return try await receiveOnce()
     }
 
     private struct Session {
-        let engine: AVAudioEngine
-        let audioWriter: AudioFileWriter
-        let bridge: TapBridge
-        let recordingURL: URL
-        let isTemporary: Bool
+        let capture: Microphone16kCapture
+        let socket: URLSessionWebSocketTask
+        let chunkContinuation: AsyncStream<Data>.Continuation
+        let senderTask: Task<Void, any Swift.Error>
+        let receiverTask: Task<Void, any Swift.Error>
+        let accumulator: QwenASRTranscriptAccumulator
     }
 }

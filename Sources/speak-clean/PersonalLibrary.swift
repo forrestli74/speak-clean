@@ -165,7 +165,8 @@ enum AppConfig {
         TextCleaner.resolveAPIKey(override: apiKey)
     }
 
-    /// Speech-to-text backend (`apple-native` or `qwen-audio-3.1-asr-flash`).
+    /// Speech-to-text backend (`apple-native`, `qwen-audio-3.1-asr-flash`, or
+    /// `qwen3-asr-1.7b-local`).
     static var sttProvider: STTProvider {
         get {
             guard let raw = defaults.string(forKey: sttProviderKey),
