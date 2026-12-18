@@ -33,8 +33,11 @@ final class AppController {
     /// Apple on-device streaming speech transcriber.
     let transcriber = Transcriber()
 
-    /// DashScope Qwen-Audio-3.1-ASR-Flash recorder + transcriber.
+    /// DashScope Qwen-Audio-3.1-ASR-Flash streaming transcriber.
     let qwenTranscriber = QwenASRTranscriber()
+
+    /// Local Qwen3-ASR 1.7B recorder + warm llama-server client.
+    let qwenLocalTranscriber = Qwen3LocalASRTranscriber()
 
     init(check: @escaping () async -> State) {
         self.check = check
@@ -46,6 +49,7 @@ final class AppController {
     func reset() async {
         await transcriber.cancel()
         qwenTranscriber.cancel()
+        qwenLocalTranscriber.cancel()
         setState(.notReady(reason: "Checking availability…"))
         setState(await check())
     }

@@ -140,6 +140,13 @@ final class RecordingCoordinator {
         Task { [weak self] in
             await self?.bootstrap()
         }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Qwen3LocalASRService.shared.stopImmediately()
+        }
     }
 
     @MainActor deinit {
@@ -174,6 +181,9 @@ final class RecordingCoordinator {
     /// checks via `AppController.reset()`.
     func reset() async {
         activeDebugSession = nil
+        if AppConfig.sttProvider != .qwen3ASRLocal {
+            await Qwen3LocalASRService.shared.stop()
+        }
         await controller.reset()
     }
 
@@ -351,13 +361,24 @@ final class RecordingCoordinator {
         }
         activeDebugSession = debugSession
 
+        let dictionary = AppConfig.loadDictionary()
+        let dashscopeApiKey = AppConfig.dashscopeApiKey
+        let dashscopeBaseURL = AppConfig.dashscopeBaseURL
         Task { @MainActor in
             do {
                 switch sttProvider {
                 case .appleNative:
                     try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
                 case .qwenASRFlash:
-                    try await controller.qwenTranscriber.start(audioOutputURL: debugSession?.audioURL)
+                    try await controller.qwenTranscriber.start(
+                        audioOutputURL: debugSession?.audioURL,
+                        dictionary: dictionary,
+                        model: QwenASRClient.defaultModel,
+                        apiKey: dashscopeApiKey,
+                        baseURL: dashscopeBaseURL
+                    )
+                case .qwen3ASRLocal:
+                    try await controller.qwenLocalTranscriber.start(audioOutputURL: debugSession?.audioURL)
                 }
             } catch {
                 print("[recording] start failed: \(error)")
@@ -408,8 +429,6 @@ final class RecordingCoordinator {
             let dictionary = AppConfig.loadDictionary()
             let model = AppConfig.cleanupModel
             let apiKey = AppConfig.apiKey
-            let dashscopeApiKey = AppConfig.dashscopeApiKey
-            let dashscopeBaseURL = AppConfig.dashscopeBaseURL
             let t0 = CFAbsoluteTimeGetCurrent()
             var raw: String?
             var transcribeMs: Int?
@@ -419,12 +438,9 @@ final class RecordingCoordinator {
                 case .appleNative:
                     rawTranscript = try await controller.transcriber.stop()
                 case .qwenASRFlash:
-                    rawTranscript = try await controller.qwenTranscriber.stop(
-                        dictionary: dictionary,
-                        model: QwenASRClient.defaultModel,
-                        apiKey: dashscopeApiKey,
-                        baseURL: dashscopeBaseURL
-                    )
+                    rawTranscript = try await controller.qwenTranscriber.stop()
+                case .qwen3ASRLocal:
+                    rawTranscript = try await controller.qwenLocalTranscriber.stop()
                 }
                 let t1 = CFAbsoluteTimeGetCurrent()
                 let rawElapsedMs = Self.msInt(t1 - t0)

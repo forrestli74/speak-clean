@@ -12,9 +12,11 @@ import SpeakCleanCore
 /// 2. DeepSeek API reachable, key accepted, and configured model present in `/models`.
 /// 3. If `sttProvider == .qwenASRFlash`: DashScope API key present, endpoint URL
 ///    valid, and DashScope reachable with accepted credentials.
-/// 4. `AVCaptureDevice.requestAccess(for: .audio)` — microphone
+/// 4. If `sttProvider == .qwen3ASRLocal`: local Qwen3-ASR model + `llama-server`
+///    installed, and the warm server started successfully.
+/// 5. `AVCaptureDevice.requestAccess(for: .audio)` — microphone
 ///    permission (prompts the user on first run).
-/// 5. If `sttProvider == .appleNative`: `DictationTranscriber.supportedLocale(equivalentTo:)`
+/// 6. If `sttProvider == .appleNative`: `DictationTranscriber.supportedLocale(equivalentTo:)`
 ///    and `AssetInventory.assetInstallationRequest(supporting:)`.
 ///
 /// Returns `.ready` only if all checks pass. Called on launch and from
@@ -62,12 +64,22 @@ func runAvailabilityChecks(
         }
     }
 
-    // 4. Microphone permission
+    // 4. Local Qwen3-ASR installation + warm server (when selected)
+    if sttProvider == .qwen3ASRLocal {
+        do {
+            try Qwen3LocalASRService.validateInstallation()
+            _ = try await Qwen3LocalASRService.shared.prepare()
+        } catch {
+            return .notReady(reason: error.localizedDescription)
+        }
+    }
+
+    // 5. Microphone permission
     guard await AVCaptureDevice.requestAccess(for: .audio) else {
         return .notReady(reason: "Microphone permission denied. Grant it in System Settings.")
     }
 
-    // 5. Apple on-device STT locale & assets (only needed for Apple native STT)
+    // 6. Apple on-device STT locale & assets (only needed for Apple native STT)
     if sttProvider == .appleNative {
         guard let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale.current) else {
             return .notReady(reason: "Dictation doesn't support your locale (\(Locale.current.identifier)).")
