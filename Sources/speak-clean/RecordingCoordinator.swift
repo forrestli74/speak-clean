@@ -65,9 +65,16 @@ final class RecordingCoordinator {
     /// and gates hotkey re-entry. Mutated only on the main actor.
     private(set) var phase: RecordingPhase = .idle
 
-    /// Mirrors `AppConfig.debugMode` so SwiftUI views (menu bar, Settings)
-    /// re-render immediately when debug mode is toggled.
+    /// Mirrors `AppConfig.debugMode` so Settings re-renders immediately
+    /// when debug mode is toggled.
     private(set) var debugMode: Bool = AppConfig.debugMode
+
+    /// Recent final transcriptions (last 7 days, newest first) shown in
+    /// the Settings Transcriptions tab.
+    private(set) var transcriptions: [TranscriptionEntry] = []
+
+    /// Persistent store backing `transcriptions`.
+    @ObservationIgnored private let historyStore = TranscriptionHistoryStore(fileURL: AppConfig.historyURL)
 
     /// Pending post-recording Task (stop → clean → paste). Gates
     /// `startRecording` so a second hotkey press cannot race a still-
@@ -101,8 +108,13 @@ final class RecordingCoordinator {
     /// Preview request lifecycle. Generation guards against stale responses.
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var previewDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var localPartialTask: Task<Void, Never>?
     @ObservationIgnored private var previewGeneration = 0
     @ObservationIgnored private var hudStatus = ""
+
+    /// Speech-to-text backend captured when `startRecording()` begins so
+    /// changing Settings mid-recording never mixes providers between start/stop.
+    @ObservationIgnored private var activeSTTProvider: STTProvider = .appleNative
 
     /// `NSEvent.addGlobalMonitorForEvents` / `addLocalMonitorForEvents`
     /// handles. Stored so `deinit` can remove them.
@@ -130,10 +142,22 @@ final class RecordingCoordinator {
             // Read the user-configured model and optional API key on the main
             // actor at each check time, so Settings or `defaults write` changes
             // take effect on the next Reset.
-            let (model, apiKey) = await MainActor.run {
-                (AppConfig.cleanupModel, AppConfig.apiKey)
+            let (model, apiKey, sttProvider, dashscopeApiKey, dashscopeBaseURL) = await MainActor.run {
+                (
+                    AppConfig.cleanupModel,
+                    AppConfig.apiKey,
+                    AppConfig.sttProvider,
+                    AppConfig.dashscopeApiKey,
+                    AppConfig.dashscopeBaseURL
+                )
             }
-            return await runAvailabilityChecks(cleanupModel: model, apiKey: apiKey)
+            return await runAvailabilityChecks(
+                cleanupModel: model,
+                apiKey: apiKey,
+                sttProvider: sttProvider,
+                dashscopeApiKey: dashscopeApiKey,
+                dashscopeBaseURL: dashscopeBaseURL
+            )
         })
         // Self-bootstrap. `SwiftUI Scene` has no `.task` modifier, and
         // `MenuBarExtra`'s content closure only renders when the menu is
@@ -142,6 +166,13 @@ final class RecordingCoordinator {
         // because `bootstrap()` is idempotent (guarded by `bootstrapped`).
         Task { [weak self] in
             await self?.bootstrap()
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Qwen3LocalASRService.shared.stopImmediately()
         }
     }
 
@@ -168,6 +199,7 @@ final class RecordingCoordinator {
     func bootstrap() async {
         guard !bootstrapped else { return }
         bootstrapped = true
+        pruneAndLoadHistory()
         installHotkey()
         await controller.reset()
     }
@@ -179,6 +211,9 @@ final class RecordingCoordinator {
         resetTranscriberCallbacks()
         previewHUD.hide()
         activeDebugSession = nil
+        if AppConfig.sttProvider != .qwen3ASRLocal {
+            await Qwen3LocalASRService.shared.stop()
+        }
         await controller.reset()
     }
 
@@ -187,9 +222,47 @@ final class RecordingCoordinator {
         AppConfig.openDictionary()
     }
 
-    /// Opens the local debug recordings folder in Finder.
+    /// Opens the local debug recordings folder in Finder, pruning any
+    /// expired (>7 days old) debug sessions first.
     func openDebugFolder() {
+        DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
         AppConfig.openDebugFolder()
+    }
+
+    /// Prune expired entries (>7 days old) from both transcription history
+    /// and debug recordings, and refresh `transcriptions`.
+    func refreshTranscriptions() {
+        DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
+        transcriptions = historyStore.load()
+    }
+
+    /// Copy a past transcription onto the general pasteboard without
+    /// restoring the previous clipboard contents.
+    func copyTranscription(_ entry: TranscriptionEntry) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(entry.text, forType: .string)
+    }
+
+    /// Run startup retention cleanup for debug folders and transcription
+    /// history, seeding `history.json` once from recent debug folders if
+    /// no history file exists yet.
+    private func pruneAndLoadHistory() {
+        DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
+        if !FileManager.default.fileExists(atPath: historyStore.fileURL.path) {
+            let seeded = DebugRecordingSession.loadRecentTranscriptions(in: AppConfig.debugDir)
+            if !seeded.isEmpty {
+                do {
+                    transcriptions = try historyStore.save(seeded)
+                    return
+                } catch {
+                    print("[history] failed to migrate recent debug transcriptions: \(error.localizedDescription)")
+                    transcriptions = seeded
+                    return
+                }
+            }
+        }
+        transcriptions = historyStore.load()
     }
 
     /// Persist and publish a debug-mode toggle change.
@@ -301,8 +374,12 @@ final class RecordingCoordinator {
         guard case .ready = controller.state, inFlight == nil, phase == .idle else { return }
         phase = .recording
 
+        let sttProvider = AppConfig.sttProvider
+        activeSTTProvider = sttProvider
+
         let debugSession: DebugRecordingSession?
         if AppConfig.debugMode {
+            DebugRecordingSession.pruneExpired(in: AppConfig.debugDir)
             do {
                 debugSession = try DebugRecordingSession.begin(in: AppConfig.debugDir)
             } catch {
@@ -325,25 +402,29 @@ final class RecordingCoordinator {
         lastPreviewResult = nil
         cancelPreviewTasks()
 
-        let transcriber = controller.transcriber
-        transcriber.onTranscriptUpdate = { [weak self] update in
-            self?.handleTranscriptUpdate(update)
-        }
-        transcriber.onVoiceActivity = { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.handleVoiceActivity(event)
-            }
-        }
-        transcriber.voiceActivityConfiguration = inlineEditEnabled
-            ? VoiceActivityConfiguration(pauseDuration: AppConfig.previewPauseSeconds)
-            : nil
+        let dictionary = sessionDictionary
+        let dashscopeApiKey = AppConfig.dashscopeApiKey
+        let dashscopeBaseURL = AppConfig.dashscopeBaseURL
+        configureVoiceCallbacks(for: sttProvider)
 
         hudStatus = "Listening…"
         previewHUD.show(raw: "", preview: nil, status: hudStatus)
-
         Task { @MainActor in
             do {
-                try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
+                switch sttProvider {
+                case .appleNative:
+                    try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
+                case .qwenASRFlash:
+                    try await controller.qwenTranscriber.start(
+                        audioOutputURL: debugSession?.audioURL,
+                        dictionary: dictionary,
+                        model: QwenASRClient.defaultModel,
+                        apiKey: dashscopeApiKey,
+                        baseURL: dashscopeBaseURL
+                    )
+                case .qwen3ASRLocal:
+                    try await controller.qwenLocalTranscriber.start(audioOutputURL: debugSession?.audioURL)
+                }
             } catch {
                 print("[recording] start failed: \(error)")
                 resetTranscriberCallbacks()
@@ -352,6 +433,7 @@ final class RecordingCoordinator {
                     Self.writeDebugMetadata(
                         to: debugSession,
                         model: AppConfig.cleanupModel,
+                        sttProvider: sttProvider.rawValue,
                         dictionary: AppConfig.loadDictionary(),
                         transcribeMs: nil,
                         cleanMs: nil,
@@ -386,6 +468,7 @@ final class RecordingCoordinator {
         updateHUD()
 
         let controller = self.controller
+        let sttProvider = self.activeSTTProvider
         let debugSession = self.activeDebugSession
         self.activeDebugSession = nil
         let inlineEnabled = self.inlineEditEnabled
@@ -400,9 +483,7 @@ final class RecordingCoordinator {
             defer {
                 self?.inFlight = nil
                 self?.phase = .idle
-                controller.transcriber.onTranscriptUpdate = nil
-                controller.transcriber.onVoiceActivity = nil
-                controller.transcriber.voiceActivityConfiguration = nil
+                self?.resetTranscriberCallbacks()
                 self?.previewHUD.hide()
                 self?.isSpeechPaused = false
             }
@@ -410,12 +491,20 @@ final class RecordingCoordinator {
             var raw: String?
             var transcribeMs: Int?
             do {
-                let rawTranscript = try await controller.transcriber.stop()
+                let rawTranscript: String
+                switch sttProvider {
+                case .appleNative:
+                    rawTranscript = try await controller.transcriber.stop()
+                case .qwenASRFlash:
+                    rawTranscript = try await controller.qwenTranscriber.stop()
+                case .qwen3ASRLocal:
+                    rawTranscript = try await controller.qwenLocalTranscriber.stop()
+                }
                 let t1 = CFAbsoluteTimeGetCurrent()
                 let rawElapsedMs = Self.msInt(t1 - t0)
                 raw = rawTranscript
                 transcribeMs = rawElapsedMs
-                print("[raw] \(rawTranscript.isEmpty ? "(empty)" : rawTranscript) — transcribe=\(rawElapsedMs)ms")
+                print("[raw] \(rawTranscript.isEmpty ? "(empty)" : rawTranscript) — stt=\(sttProvider.rawValue) transcribe=\(rawElapsedMs)ms")
 
                 if let debugSession {
                     do {
@@ -461,6 +550,7 @@ final class RecordingCoordinator {
                     Self.writeDebugMetadata(
                         to: debugSession,
                         model: model,
+                        sttProvider: sttProvider.rawValue,
                         dictionary: dictionary,
                         transcribeMs: rawElapsedMs,
                         cleanMs: cleanElapsedMs,
@@ -476,6 +566,7 @@ final class RecordingCoordinator {
                     print("[cleaned] LLM returned empty for non-empty transcript")
                 }
                 if !cleaned.isEmpty {
+                    self?.recordTranscription(cleaned)
                     self?.pasteText(cleaned)
                 }
             } catch {
@@ -484,6 +575,7 @@ final class RecordingCoordinator {
                     Self.writeDebugMetadata(
                         to: debugSession,
                         model: model,
+                        sttProvider: sttProvider.rawValue,
                         dictionary: dictionary,
                         transcribeMs: transcribeMs,
                         cleanMs: nil,
@@ -497,6 +589,18 @@ final class RecordingCoordinator {
                 print("[transcription failed] \(error)")
                 controller.setState(.notReady(reason: "Transcription failed: \(error.localizedDescription)"))
             }
+        }
+    }
+
+    /// Append a completed transcription to history and publish the updated list.
+    private func recordTranscription(_ text: String) {
+        do {
+            transcriptions = try historyStore.append(text)
+        } catch {
+            print("[history] failed to save transcription: \(error.localizedDescription)")
+            transcriptions = TranscriptionHistoryStore.prune(
+                [TranscriptionEntry(text: text)] + transcriptions
+            )
         }
     }
 
@@ -550,7 +654,84 @@ final class RecordingCoordinator {
             updateHUD()
         case .paused:
             isSpeechPaused = true
-            schedulePreview()
+            switch activeSTTProvider {
+            case .appleNative, .qwenASRFlash:
+                schedulePreview()
+            case .qwen3ASRLocal:
+                startLocalPartialTranscription()
+            }
+        }
+    }
+
+    /// Configure transcript + VAD callbacks on whichever backend is active.
+    /// Callbacks are cleared on stop/reset via `resetTranscriberCallbacks()`.
+    private func configureVoiceCallbacks(for provider: STTProvider) {
+        let vadConfig: VoiceActivityConfiguration? = inlineEditEnabled
+            ? VoiceActivityConfiguration(pauseDuration: AppConfig.previewPauseSeconds)
+            : nil
+        let updateHandler: (TranscriptUpdate) -> Void = { [weak self] update in
+            self?.handleTranscriptUpdate(update)
+        }
+        let voiceHandler: @Sendable (VoiceActivityEvent) -> Void = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleVoiceActivity(event)
+            }
+        }
+
+        switch provider {
+        case .appleNative:
+            let transcriber = controller.transcriber
+            transcriber.onTranscriptUpdate = updateHandler
+            transcriber.onVoiceActivity = voiceHandler
+            transcriber.voiceActivityConfiguration = vadConfig
+        case .qwenASRFlash:
+            let transcriber = controller.qwenTranscriber
+            transcriber.onTranscriptUpdate = updateHandler
+            transcriber.onVoiceActivity = voiceHandler
+            transcriber.voiceActivityConfiguration = vadConfig
+        case .qwen3ASRLocal:
+            let transcriber = controller.qwenLocalTranscriber
+            transcriber.onVoiceActivity = voiceHandler
+            transcriber.voiceActivityConfiguration = vadConfig
+        }
+    }
+
+    /// Local Qwen3-ASR is batch inference, so at each VAD pause we transcribe
+    /// the audio captured so far with the warm server, then feed that raw text
+    /// through the same preview pipeline.
+    private func startLocalPartialTranscription() {
+        guard phase == .recording, inlineEditEnabled else { return }
+        localPartialTask?.cancel()
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        hudStatus = "Transcribing…"
+        updateHUD()
+
+        localPartialTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let text = try await self.controller.qwenLocalTranscriber.partialTranscript()
+                guard !Task.isCancelled,
+                      self.previewGeneration == generation,
+                      self.phase == .recording,
+                      self.isSpeechPaused else { return }
+                let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.latestPartial = raw
+                self.localPartialTask = nil
+                self.hudStatus = "Listening…"
+                self.updateHUD()
+                if !raw.isEmpty && raw != self.lastPreviewTranscript {
+                    self.schedulePreview()
+                }
+            } catch is CancellationError {
+                // Superseded by resumed speech or stop.
+            } catch {
+                guard self.previewGeneration == generation else { return }
+                print("[preview] partial transcription failed: \(error.localizedDescription)")
+                self.localPartialTask = nil
+                self.hudStatus = "Listening…"
+                self.updateHUD()
+            }
         }
     }
 
@@ -632,6 +813,8 @@ final class RecordingCoordinator {
     }
 
     private func cancelPreviewTasks() {
+        localPartialTask?.cancel()
+        localPartialTask = nil
         previewDebounceTask?.cancel()
         previewDebounceTask = nil
         previewTask?.cancel()
@@ -644,6 +827,15 @@ final class RecordingCoordinator {
         transcriber.onTranscriptUpdate = nil
         transcriber.onVoiceActivity = nil
         transcriber.voiceActivityConfiguration = nil
+
+        let qwen = controller.qwenTranscriber
+        qwen.onTranscriptUpdate = nil
+        qwen.onVoiceActivity = nil
+        qwen.voiceActivityConfiguration = nil
+
+        let local = controller.qwenLocalTranscriber
+        local.onVoiceActivity = nil
+        local.voiceActivityConfiguration = nil
     }
 
     private func updateHUD() {
@@ -664,6 +856,7 @@ final class RecordingCoordinator {
     private static func writeDebugMetadata(
         to session: DebugRecordingSession,
         model: String,
+        sttProvider: String,
         dictionary: [String],
         transcribeMs: Int?,
         cleanMs: Int?,
@@ -686,7 +879,8 @@ final class RecordingCoordinator {
             raw: raw,
             cleaned: cleaned,
             audioFile: audioFile,
-            error: error
+            error: error,
+            sttProvider: sttProvider
         )
         do {
             try session.saveMetadata(metadata)

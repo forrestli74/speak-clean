@@ -24,9 +24,13 @@ macOS 26+, Apple Silicon, and a DeepSeek API key (`DEEPSEEK_API_KEY`).
 
 ## How it works
 
-Press the configured shortcut (default: `option+space`) to start recording. macOS captures microphone audio and streams it through Apple's on-device `SpeechAnalyzer`. Press the shortcut again to stop — the raw transcript is sent to DeepSeek (`deepseek-flash`, non-thinking mode) for filler-word, self-correction, punctuation, and list cleanup, then pasted into whatever app has focus.
+Press the configured shortcut (default: `option+space`) to start recording. macOS captures microphone audio and transcribes it using one of three engines (selectable in **Settings…**):
 
-All speech recognition runs on-device; only the text transcript is sent to DeepSeek for cleanup.
+- **Apple SpeechAnalyzer (On-Device)** (default): streaming recognition while you speak.
+- **Qwen-Audio-3.1-ASR-Flash**: low-latency streaming over DashScope (`~/.dashscope/api_key`, `DASHSCOPE_API_KEY` in `~/.env`, or Settings). Audio is sent to the configured DashScope endpoint.
+- **Qwen3-ASR 1.7B (Local)**: runs locally with a warm `llama-server` (`~/asr-models/qwen3-asr-1.7b/Qwen3-ASR-1.7B-Q8_0.gguf`, `llama.cpp` installed). Audio stays on this Mac; about 1 GB RAM stays warm while selected.
+
+Press the shortcut again to stop — the raw transcript is sent to DeepSeek (`deepseek-flash`, non-thinking mode) for filler-word, self-correction, punctuation, and list cleanup, then pasted into whatever app has focus. Each engine uses its lowest-latency path: streaming audio during recording when supported, and a pre-warmed server for the local model.
 
 ## Setup
 
@@ -46,7 +50,7 @@ Enable **Debug Mode** in **Settings…** (or via `defaults write local.speakclea
 - `cleaned.txt` — cleaned output returned by DeepSeek
 - `metadata.json` — model, locale, dictionary, timings, raw/cleaned text, and any error
 
-Click **Open Debug Folder…** in Settings or the menu bar to inspect recordings in Finder.
+Click **Open Debug Folder…** in **Settings…** to inspect recordings in Finder. Debug folders and transcription history entries older than 7 days are automatically removed.
 
 ## Development
 

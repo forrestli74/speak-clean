@@ -41,6 +41,13 @@ public final class Transcriber {
         public var errorDescription: String? { reason }
     }
 
+    /// Transcription options shared by both live dictation (`Transcriber`)
+    /// and STT asset checks (`AvailabilityChecker`). Enabling `.punctuation`
+    /// lets Apple's on-device `DictationTranscriber` insert automatic
+    /// punctuation (periods, commas, question marks) and handle spoken
+    /// punctuation cues.
+    public nonisolated static let transcriptionOptions: Set<DictationTranscriber.TranscriptionOption> = [.punctuation]
+
     /// The active recording session, if any. `nil` between recordings.
     /// Presence of a non-nil value means `start()` succeeded and neither
     /// `stop()` nor `cancel()` has run yet.
@@ -99,7 +106,7 @@ public final class Transcriber {
         let transcriber = DictationTranscriber(
             locale: locale,
             contentHints: [],
-            transcriptionOptions: [],
+            transcriptionOptions: Self.transcriptionOptions,
             reportingOptions: [.volatileResults],
             attributeOptions: []
         )

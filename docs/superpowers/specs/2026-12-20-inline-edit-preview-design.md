@@ -30,7 +30,8 @@ press H → final transcript → final result → paste once
   fires `.paused`; there is no separate hangover and VAD pause timer.
 - Runs in parallel on copies of converted audio buffers off the realtime tap.
   It never mutates, slices, gates, or finalizes the STT input stream. No
-  `finalizeThrough` calls during recording.
+  `finalizeThrough` calls during recording. Wired into both Apple
+  `Transcriber` and shared `Microphone16kCapture` (Qwen cloud + local Qwen3).
 - VAD events are timing only: `.speechStarted` and `.paused(duration:)`.
   Recording ends only on explicit shortcut press.
 - Default thresholds (normalized 0...1): start RMS `0.012`, keep RMS `0.0072`,
@@ -73,6 +74,12 @@ Observed with `SpeechAnalyzer` file mode and live streaming:
   snapshot at the pause; the final call always uses the final STT transcript.
 - `Transcriber` now forwards each volatile/final result as
   `TranscriptUpdate(committed:volatile:)`. HUD raw text = trimmed partial.
+- Qwen-Audio cloud forwards `result-generated` sentences as partial updates
+  (sentence_end=false is volatile; sentence_end=true commits the sentence).
+- Local Qwen3-ASR is batch-only: at each VAD pause the transcriber builds a
+  WAV snapshot from captured PCM and asks the warm `llama-server` for the
+  transcript so far, then feeds it through the same preview pipeline. Final
+  stop still transcribes the complete WAV through the normal provider path.
 - Preview requests are debounced `150 ms` after `.paused` / volatile updates,
   cancelled on `.speechStarted`, and guarded by a generation counter plus
   snapshot equality so stale LLM responses never overwrite newer text.
@@ -117,6 +124,12 @@ Prompt rules:
 - `Sources/SpeakCleanCore/VoiceActivityDetector.swift` — VAD, events, monitor
 - `Sources/SpeakCleanCore/Transcriber.swift` — volatile/final transcript
   updates, VAD attachment
+- `Sources/SpeakCleanCore/PCM16Capture.swift` — VAD attachment + in-memory WAV
+  snapshot encoder for local Qwen previews
+- `Sources/SpeakCleanCore/QwenASRTranscriber.swift` — partial sentence updates
+  + VAD attachment
+- `Sources/SpeakCleanCore/Qwen3LocalASR.swift` — partial transcription at pause
+  + VAD attachment
 - `Sources/SpeakCleanCore/TextCleaner.swift` — inline prompt + call, old prompt
   unchanged
 - `Sources/speak-clean/PreviewHUD.swift` — non-activating floating HUD

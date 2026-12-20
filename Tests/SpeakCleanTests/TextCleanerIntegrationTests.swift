@@ -251,4 +251,37 @@ struct TextCleanerIntegrationTests {
         #expect(listLineCount(result) == 0)
         #expect(result.lowercased().contains("went to work"))
     }
+
+    @Test func addsNaturalQuestionMarkAndComma() async throws {
+        if skipIfUnavailable() { return }
+        let result = try await TextCleaner.clean(
+            "if you have a minute can you check the build",
+            dictionary: []
+        )
+        #expect(result.contains(","))
+        #expect(result.contains("?"))
+        #expect(result.lowercased().contains("check the build"))
+    }
+
+    @Test func newLineInsertsSingleLineBreak() async throws {
+        if skipIfUnavailable() { return }
+        let result = try await TextCleaner.clean(
+            "hi Alex new line let's sync at three",
+            dictionary: ["Alex"]
+        )
+        #expect(result.contains("\n"))
+        #expect(!result.lowercased().contains("new line"))
+        #expect(result.contains("Alex"))
+        #expect(result.lowercased().contains("sync at three"))
+    }
+
+    @Test func spokenQuotesProduceQuotationMarks() async throws {
+        if skipIfUnavailable() { return }
+        let result = try await TextCleaner.clean(
+            "he called it quote a major breakthrough unquote",
+            dictionary: []
+        )
+        #expect(result.contains("\"a major breakthrough\""))
+        #expect(!result.lowercased().contains("quote"))
+    }
 }

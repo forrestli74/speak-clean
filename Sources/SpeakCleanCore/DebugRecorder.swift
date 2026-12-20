@@ -118,6 +118,7 @@ public struct DebugRecordingSession: Sendable {
         public let cleaned: String?
         public let audioFile: String?
         public let error: String?
+        public let sttProvider: String?
 
         public init(
             timestamp: String,
@@ -130,7 +131,8 @@ public struct DebugRecordingSession: Sendable {
             raw: String?,
             cleaned: String?,
             audioFile: String? = "audio.wav",
-            error: String? = nil
+            error: String? = nil,
+            sttProvider: String? = nil
         ) {
             self.timestamp = timestamp
             self.model = model
@@ -143,8 +145,12 @@ public struct DebugRecordingSession: Sendable {
             self.cleaned = cleaned
             self.audioFile = audioFile
             self.error = error
+            self.sttProvider = sttProvider
         }
     }
+
+    /// Debug session folders older than 7 days are automatically pruned.
+    public static let defaultRetentionInterval: TimeInterval = TranscriptionHistoryStore.defaultRetentionInterval
 
     public let directoryURL: URL
     public let startedAt: Date
@@ -193,6 +199,90 @@ public struct DebugRecordingSession: Sendable {
         try data.write(to: metadataURL, options: .atomic)
     }
 
+    /// Remove debug session subdirectories older than `maxAge` (default: 7 days)
+    /// relative to `now`. Unrecognized files and folders are left untouched.
+    /// Returns the number of removed session directories.
+    @discardableResult
+    public static func pruneExpired(
+        in baseDirectory: URL,
+        olderThan maxAge: TimeInterval = defaultRetentionInterval,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> Int {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var removed = 0
+        for itemURL in contents {
+            let isDir = (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            guard let date = sessionDate(for: itemURL, timeZone: timeZone) else { continue }
+            if now.timeIntervalSince(date) > maxAge {
+                do {
+                    try fm.removeItem(at: itemURL)
+                    removed += 1
+                } catch {
+                    print("[debug] failed to prune expired folder \(itemURL.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        }
+        return removed
+    }
+
+    /// Read completed final transcriptions from existing debug session folders
+    /// within `maxAge` (default: 7 days). Used to seed transcription history on
+    /// first launch after upgrading if debug recordings already exist.
+    public static func loadRecentTranscriptions(
+        in baseDirectory: URL,
+        maxAge: TimeInterval = defaultRetentionInterval,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> [TranscriptionEntry] {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var entries: [TranscriptionEntry] = []
+        for itemURL in contents {
+            let isDir = (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            guard let date = sessionDate(for: itemURL, timeZone: timeZone),
+                  now.timeIntervalSince(date) <= maxAge else {
+                continue
+            }
+
+            let cleanedText: String?
+            if let meta = readMetadata(in: itemURL),
+               let cleaned = meta.cleaned,
+               !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cleanedText = cleaned
+            } else if let text = try? String(
+                contentsOf: itemURL.appendingPathComponent("cleaned.txt"),
+                encoding: .utf8
+            ), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cleanedText = text
+            } else {
+                cleanedText = nil
+            }
+
+            if let cleanedText {
+                entries.append(TranscriptionEntry(timestamp: date, text: cleanedText))
+            }
+        }
+        return TranscriptionHistoryStore.prune(entries, olderThan: maxAge, now: now)
+    }
+
     /// Format a Date as ISO-8601 with fractional seconds in `timeZone` for `metadata.json`.
     public static func formatISOTimestamp(_ date: Date, timeZone: TimeZone = .current) -> String {
         let formatter = ISO8601DateFormatter()
@@ -209,5 +299,54 @@ public struct DebugRecordingSession: Sendable {
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss.SSS"
         return formatter.string(from: date)
+    }
+
+    private static func readMetadata(in directoryURL: URL) -> Metadata? {
+        let metadataURL = directoryURL.appendingPathComponent("metadata.json")
+        guard let data = try? Data(contentsOf: metadataURL) else { return nil }
+        return try? JSONDecoder().decode(Metadata.self, from: data)
+    }
+
+    private static func sessionDate(for directoryURL: URL, timeZone: TimeZone) -> Date? {
+        if let meta = readMetadata(in: directoryURL),
+           let parsed = parseISOTimestamp(meta.timestamp) {
+            return parsed
+        }
+        return parseFolderTimestamp(directoryURL.lastPathComponent, timeZone: timeZone)
+    }
+
+    private static func parseISOTimestamp(_ string: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: string) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: string)
+    }
+
+    /// Parse a folder name generated by `formatFolderTimestamp` (`yyyy-MM-dd_HH-mm-ss.SSS`
+    /// with optional `-2`, `-3`, … collision suffix). Returns `nil` for unrelated names.
+    static func parseFolderTimestamp(_ folderName: String, timeZone: TimeZone = .current) -> Date? {
+        let timestampLength = 23 // "yyyy-MM-dd_HH-mm-ss.SSS".count
+        guard folderName.count >= timestampLength else { return nil }
+
+        let splitIndex = folderName.index(folderName.startIndex, offsetBy: timestampLength)
+        let prefix = String(folderName[..<splitIndex])
+        let remainder = folderName[splitIndex...]
+        if !remainder.isEmpty {
+            guard remainder.first == "-",
+                  remainder.dropFirst().count > 0,
+                  remainder.dropFirst().allSatisfy(\.isNumber) else {
+                return nil
+            }
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss.SSS"
+        return formatter.date(from: prefix)
     }
 }
