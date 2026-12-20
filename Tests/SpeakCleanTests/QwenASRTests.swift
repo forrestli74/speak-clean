@@ -203,6 +203,27 @@ struct QwenASRClientTests {
         let text = await accumulator.transcript()
         #expect(text == "Hello world.")
     }
+
+    @Test func accumulatorSnapshotTracksPartialUntilFinal() async {
+        let accumulator = QwenASRTranscriptAccumulator()
+        await accumulator.record(sentenceID: 1, text: "Hello ")
+        await accumulator.recordPartial(sentenceID: 2, text: "wor")
+
+        let before = await accumulator.snapshot()
+        #expect(before.committed == "Hello")
+        #expect(before.volatile == "wor")
+
+        await accumulator.recordPartial(sentenceID: 2, text: "world")
+        let mid = await accumulator.snapshot()
+        #expect(mid.committed == "Hello")
+        #expect(mid.volatile == "world")
+
+        await accumulator.record(sentenceID: 2, text: "world.")
+        let after = await accumulator.snapshot()
+        #expect(after.committed == "Hello world.")
+        #expect(after.volatile == "")
+        #expect(after.partial == "Hello world.")
+    }
 }
 
 @Suite("AppConfig STT provider")

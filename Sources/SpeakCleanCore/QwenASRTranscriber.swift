@@ -404,19 +404,39 @@ struct QwenASRServerEvent: Decodable, Sendable {
 /// Collects finalized sentence text from `result-generated` events.
 actor QwenASRTranscriptAccumulator {
     private var finals: [Int: String] = [:]
+    private var partials: [Int: String] = [:]
     private var anonymous: [String] = []
+    private var anonymousPartial: String = ""
 
     func record(sentenceID: Int?, text: String) {
         if let sentenceID {
             finals[sentenceID] = text
+            partials.removeValue(forKey: sentenceID)
         } else {
             anonymous.append(text)
+            anonymousPartial = ""
+        }
+    }
+
+    func recordPartial(sentenceID: Int?, text: String) {
+        if let sentenceID {
+            partials[sentenceID] = text
+        } else {
+            anonymousPartial = text
         }
     }
 
     func transcript() -> String {
         let ordered = finals.keys.sorted().map { finals[$0] ?? "" } + anonymous
         return ordered.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func snapshot() -> TranscriptUpdate {
+        let committed = transcript()
+        let partialIDs = Set(partials.keys).subtracting(finals.keys).sorted()
+        let volatile = (partialIDs.compactMap { partials[$0] }.joined() + anonymousPartial)
+            .trimmingCharacters(in: .whitespaces)
+        return TranscriptUpdate(committed: committed, volatile: volatile)
     }
 }
 
@@ -431,6 +451,15 @@ public final class QwenASRTranscriber {
     }
 
     private var session: Session?
+
+    /// Called on the main actor when streaming partial/final sentence text changes.
+    public var onTranscriptUpdate: ((TranscriptUpdate) -> Void)?
+
+    /// Called from a background queue when the VAD emits an event.
+    public var onVoiceActivity: (@Sendable (VoiceActivityEvent) -> Void)?
+
+    /// Enables the parallel timing-only VAD on the microphone capture.
+    public var voiceActivityConfiguration: VoiceActivityConfiguration?
 
     public init() {}
 
@@ -463,7 +492,9 @@ public final class QwenASRTranscriber {
         do {
             capture = try Microphone16kCapture(
                 fileURL: audioOutputURL,
-                onPCM: { data in continuation.yield(data) }
+                onPCM: { data in continuation.yield(data) },
+                voiceActivityConfiguration: voiceActivityConfiguration,
+                onVoiceActivity: onVoiceActivity
             )
             try capture.start()
         } catch {
@@ -493,6 +524,7 @@ public final class QwenASRTranscriber {
             }
 
             let accumulator = QwenASRTranscriptAccumulator()
+            let updateHandler = onTranscriptUpdate
             let finishData = try QwenASRClient.buildFinishTaskRequest(taskID: taskID)
             let finishString = String(decoding: finishData, as: UTF8.self)
 
@@ -512,10 +544,15 @@ public final class QwenASRTranscriber {
                     switch event.header?.event ?? "" {
                     case "result-generated":
                         if let sentence = event.payload?.output?.sentence,
-                           sentence.sentenceEnd == true,
                            sentence.heartbeat != true,
                            let text = sentence.text {
-                            await accumulator.record(sentenceID: sentence.sentenceID, text: text)
+                            if sentence.sentenceEnd == true {
+                                await accumulator.record(sentenceID: sentence.sentenceID, text: text)
+                            } else {
+                                await accumulator.recordPartial(sentenceID: sentence.sentenceID, text: text)
+                            }
+                            let update = await accumulator.snapshot()
+                            updateHandler?(update)
                         }
                     case "task-finished":
                         return

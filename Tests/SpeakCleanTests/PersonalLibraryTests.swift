@@ -38,3 +38,19 @@ struct LoadDictionaryTests {
         #expect(AppConfig.loadDictionary(from: url) == [])
     }
 }
+
+@Suite("Inline preview config")
+@MainActor
+struct InlinePreviewConfigTests {
+
+    @Test func pauseLengthIsClampedToSliderRange() {
+        #expect(AppConfig.clampPreviewPause(0.1) == 0.3)
+        #expect(AppConfig.clampPreviewPause(0.7) == 0.7)
+        #expect(AppConfig.clampPreviewPause(9.0) == 3.0)
+    }
+
+    @Test func defaultPauseAndMode() {
+        #expect(AppConfig.defaultPreviewPauseSeconds == 0.3)
+        #expect(AppConfig.defaultInlineEditEnabled == true)
+    }
+}

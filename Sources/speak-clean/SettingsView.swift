@@ -54,6 +54,8 @@ struct SettingsView: View {
     @State private var dashscopeKeyText: String = AppConfig.dashscopeApiKey
     @State private var modelText: String = AppConfig.cleanupModel
     @State private var apiKeyText: String = AppConfig.apiKey
+    @State private var inlineEditEnabled: Bool = AppConfig.inlineEditEnabled
+    @State private var previewPauseSeconds: Double = AppConfig.previewPauseSeconds
     @FocusState private var dashscopeBaseURLFocused: Bool
     @FocusState private var dashscopeKeyFocused: Bool
     @FocusState private var modelFocused: Bool
@@ -251,7 +253,33 @@ struct SettingsView: View {
                     .onChange(of: apiKeyFocused) { wasFocused, isFocused in
                         if isFocused { cancelRecording() }
                         if wasFocused && !isFocused { commitAPIKey() }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Inline Edit Preview", isOn: $inlineEditEnabled)
+                    .onChange(of: inlineEditEnabled) { _, newValue in
+                        AppConfig.inlineEditEnabled = newValue
                     }
+                Text("On: inline edit instructions + preview refresh after pauses. Off: one-shot cleanup when you stop.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Text("Preview pause")
+                        .font(.system(size: 12))
+                    Slider(value: $previewPauseSeconds, in: 0.3...3.0, step: 0.1)
+                        .onChange(of: previewPauseSeconds) { _, newValue in
+                            AppConfig.previewPauseSeconds = newValue
+                        }
+                    Text(String(format: "%.1f s", previewPauseSeconds))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .frame(width: 42, alignment: .trailing)
+                }
+                .disabled(!inlineEditEnabled)
+                Text("Silence longer than this ends the utterance and updates the preview. Press the shortcut again to finish.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -401,6 +429,10 @@ struct SettingsView: View {
         dashscopePreset = DashScopeEndpointPreset.from(baseURL: AppConfig.resolvedDashScopeBaseURL)
         modelText = AppConfig.defaultCleanupModel
         apiKeyText = ""
+        AppConfig.inlineEditEnabled = AppConfig.defaultInlineEditEnabled
+        AppConfig.previewPauseSeconds = AppConfig.defaultPreviewPauseSeconds
+        inlineEditEnabled = AppConfig.defaultInlineEditEnabled
+        previewPauseSeconds = AppConfig.defaultPreviewPauseSeconds
         coordinator.setDebugMode(AppConfig.defaultDebugMode)
         coordinator.reinstallHotkey()
         Task { await coordinator.reset() }

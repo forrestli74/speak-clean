@@ -480,6 +480,12 @@ public actor Qwen3LocalASRService {
 public final class Qwen3LocalASRTranscriber {
     private var session: Session?
 
+    /// Called from a background queue when the VAD emits an event.
+    public var onVoiceActivity: (@Sendable (VoiceActivityEvent) -> Void)?
+
+    /// Enables the parallel timing-only VAD on the microphone capture.
+    public var voiceActivityConfiguration: VoiceActivityConfiguration?
+
     public init() {}
 
     /// Begin capturing microphone audio. When `audioOutputURL` is provided
@@ -501,9 +507,15 @@ public final class Qwen3LocalASRTranscriber {
             isTemporary = true
         }
 
+        let pcmAccumulator = PCMAccumulator()
         let capture: Microphone16kCapture
         do {
-            capture = try Microphone16kCapture(fileURL: recordingURL)
+            capture = try Microphone16kCapture(
+                fileURL: recordingURL,
+                onPCM: { data in pcmAccumulator.append(data) },
+                voiceActivityConfiguration: voiceActivityConfiguration,
+                onVoiceActivity: onVoiceActivity
+            )
             try capture.start()
         } catch {
             if isTemporary {
@@ -515,8 +527,20 @@ public final class Qwen3LocalASRTranscriber {
         session = Session(
             capture: capture,
             recordingURL: recordingURL,
-            isTemporary: isTemporary
+            isTemporary: isTemporary,
+            pcmAccumulator: pcmAccumulator
         )
+    }
+
+    /// Transcribe the audio captured so far using the warm local server.
+    /// Used by the VAD-pause preview pipeline; the final `stop()` still
+    /// transcribes the complete WAV file.
+    public func partialTranscript() async throws -> String {
+        guard let s = session else { return "" }
+        let pcm = s.pcmAccumulator.snapshot()
+        guard !pcm.isEmpty else { return "" }
+        let wavData = PCM16WAV.encode(pcm: pcm)
+        return try await Qwen3LocalASRService.shared.transcribe(wavData: wavData)
     }
 
     /// Stop recording, flush the WAV file, and send it to the warm local
@@ -567,5 +591,23 @@ public final class Qwen3LocalASRTranscriber {
         let capture: Microphone16kCapture
         let recordingURL: URL
         let isTemporary: Bool
+        let pcmAccumulator: PCMAccumulator
+    }
+
+    private final class PCMAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            data.append(chunk)
+            lock.unlock()
+        }
+
+        func snapshot() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
     }
 }
