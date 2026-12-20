@@ -1,6 +1,23 @@
 import AVFoundation
 import Speech
 
+/// Snapshot of the in-progress transcript. `committed` contains finalized
+/// results; `volatile` contains the current provisional tail, which can be
+/// revised by later volatile results for the same utterance.
+public struct TranscriptUpdate: Sendable, Equatable {
+    public let committed: String
+    public let volatile: String
+
+    public var partial: String {
+        committed + volatile
+    }
+
+    public init(committed: String, volatile: String) {
+        self.committed = committed
+        self.volatile = volatile
+    }
+}
+
 /// Streaming microphone-to-text wrapper around Apple's `SpeechAnalyzer` +
 /// `DictationTranscriber`. One `Transcriber` instance hosts a single active
 /// recording session at a time: `start()` spins up an `AVAudioEngine` tap
@@ -33,6 +50,25 @@ public final class Transcriber {
     /// current session. Reset to `""` in `start()`, appended-to from the
     /// `resultsTask`, read and returned by `stop()`.
     private var accumulated: String = ""
+
+    /// Latest volatile result for the current un-finalized utterance. Not
+    /// included in `stop()`'s return value; only surfaced through
+    /// `onTranscriptUpdate` for the live HUD.
+    private var volatileText: String = ""
+
+    /// Called on the main actor whenever a volatile or final STT result
+    /// arrives. The update contains committed + latest volatile text.
+    public var onTranscriptUpdate: ((TranscriptUpdate) -> Void)?
+
+    /// Called from a background queue when the VAD emits an event. Consumers
+    /// that touch UI must hop to the main actor themselves.
+    public var onVoiceActivity: (@Sendable (VoiceActivityEvent) -> Void)?
+
+    /// When non-nil, `start()` attaches a `VoiceActivityMonitor` that observes
+    /// copies of the converted audio buffers in parallel with STT. It never
+    /// mutates or gates `AnalyzerInput`; `nil` disables VAD entirely (old
+    /// one-shot mode).
+    public var voiceActivityConfiguration: VoiceActivityConfiguration?
 
     public init() {}
 
@@ -98,7 +134,15 @@ public final class Transcriber {
             converter: converter,
             targetFormat: targetFormat,
             hwFormat: hwFormat,
-            audioWriter: audioWriter
+            audioWriter: audioWriter,
+            activityMonitor: voiceActivityConfiguration.flatMap { configuration in
+                guard let handler = onVoiceActivity else { return nil }
+                return VoiceActivityMonitor(
+                    configuration: configuration,
+                    sampleRate: targetFormat.sampleRate,
+                    onEvent: handler
+                )
+            }
         )
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { @Sendable buffer, _ in
             bridge.handle(buffer: buffer)
@@ -114,9 +158,23 @@ public final class Transcriber {
         }
 
         accumulated = ""
+        volatileText = ""
+        let updateHandler = onTranscriptUpdate
         let resultsTask = Task { @MainActor [weak self] in
-            for try await result in transcriber.results where result.isFinal {
-                self?.accumulated += String(result.text.characters)
+            for try await result in transcriber.results {
+                let text = String(result.text.characters)
+                if result.isFinal {
+                    self?.accumulated += text
+                    self?.volatileText = ""
+                } else {
+                    self?.volatileText = text
+                }
+                if let self {
+                    updateHandler?(TranscriptUpdate(
+                        committed: self.accumulated,
+                        volatile: self.volatileText
+                    ))
+                }
             }
         }
 
@@ -155,6 +213,7 @@ public final class Transcriber {
         try await s.analyzer.finalizeAndFinishThroughEndOfInput()
         try? await s.resultsTask.value
 
+        volatileText = ""
         return accumulated.trimmingCharacters(in: .whitespaces)
     }
 
@@ -174,6 +233,8 @@ public final class Transcriber {
         await s.analyzer.cancelAndFinishNow()
         s.analyzerTask.cancel()
         s.resultsTask.cancel()
+        accumulated = ""
+        volatileText = ""
     }
 
     // MARK: - Private
@@ -200,17 +261,21 @@ public final class Transcriber {
         let hwFormat: AVAudioFormat
         /// Optional WAV sink active when debug mode is enabled.
         let audioWriter: AudioFileWriter?
+        /// Optional parallel VAD observer; never part of the STT input path.
+        let activityMonitor: VoiceActivityMonitor?
 
         init(builder: AsyncStream<AnalyzerInput>.Continuation,
              converter: AVAudioConverter,
              targetFormat: AVAudioFormat,
              hwFormat: AVAudioFormat,
-             audioWriter: AudioFileWriter?) {
+             audioWriter: AudioFileWriter?,
+             activityMonitor: VoiceActivityMonitor?) {
             self.builder = builder
             self.converter = converter
             self.targetFormat = targetFormat
             self.hwFormat = hwFormat
             self.audioWriter = audioWriter
+            self.activityMonitor = activityMonitor
         }
 
         /// Called once per mic tap. Converts the hw-format buffer to the
@@ -244,6 +309,7 @@ public final class Transcriber {
             if err == nil && out.frameLength > 0 {
                 audioWriter?.write(out)
                 builder.yield(AnalyzerInput(buffer: out))
+                activityMonitor?.enqueue(out)
             }
         }
     }

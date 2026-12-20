@@ -23,6 +23,15 @@ enum AppConfig {
     /// Registered default for debug mode (off unless explicitly enabled).
     static let defaultDebugMode = false
 
+    /// Registered default for the inline-edit preview pipeline. `true` enables
+    /// pause-triggered previews during recording; `false` keeps one-shot
+    /// cleanup with the original prompt (new HUD still shows raw partial text).
+    static let defaultInlineEditEnabled = true
+
+    /// Registered default for the single VAD silence length that ends a speech
+    /// run and triggers a preview refresh.
+    static let defaultPreviewPauseSeconds = 0.3
+
     /// UserDefaults key for the DeepSeek model ID. Intentionally distinct
     /// from the legacy Ollama `"cleanupModel"` key so existing plists with
     /// `"gemma4:e2b"` don't break on upgrade.
@@ -41,6 +50,12 @@ enum AppConfig {
     /// audio, raw transcript, cleaned text, and metadata under `debugDir`.
     private static let debugModeKey = "debugMode"
 
+    /// UserDefaults key toggling the inline-edit pause-preview pipeline.
+    private static let inlineEditEnabledKey = "inlineEditEnabled"
+
+    /// UserDefaults key for the configurable VAD pause threshold (seconds).
+    private static let previewPauseSecondsKey = "previewPauseSeconds"
+
     /// The configured UserDefaults with registered defaults for any
     /// missing keys. Force-unwrapped because `suiteName` is a valid
     /// non-nil identifier.
@@ -51,6 +66,8 @@ enum AppConfig {
             modelKey: defaultCleanupModel,
             apiKeyKey: "",
             debugModeKey: defaultDebugMode,
+            inlineEditEnabledKey: defaultInlineEditEnabled,
+            previewPauseSecondsKey: defaultPreviewPauseSeconds,
         ])
         return d
     }()
@@ -144,6 +161,25 @@ enum AppConfig {
     static var debugMode: Bool {
         get { defaults.bool(forKey: debugModeKey) }
         set { defaults.set(newValue, forKey: debugModeKey) }
+    }
+
+    /// Whether pause-triggered inline-edit previews are active. Read at the
+    /// start of each recording, so toggling in Settings applies next time.
+    static var inlineEditEnabled: Bool {
+        get { defaults.bool(forKey: inlineEditEnabledKey) }
+        set { defaults.set(newValue, forKey: inlineEditEnabledKey) }
+    }
+
+    /// Seconds of silence before VAD ends a speech run and requests a preview
+    /// update. Clamped to the Settings slider range `0.3...3.0`.
+    static var previewPauseSeconds: Double {
+        get { defaults.double(forKey: previewPauseSecondsKey) }
+        set { defaults.set(clampPreviewPause(newValue), forKey: previewPauseSecondsKey) }
+    }
+
+    /// Clamp helper shared by Settings and tests.
+    static func clampPreviewPause(_ value: Double) -> Double {
+        min(max(value, 0.3), 3.0)
     }
 
     /// Parse an arbitrary shortcut string like `"cmd+shift+d"`, `"fn"`,

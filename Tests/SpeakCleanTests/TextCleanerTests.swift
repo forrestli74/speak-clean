@@ -25,6 +25,55 @@ struct TextCleanerInstructionsTests {
     }
 }
 
+@Suite("TextCleaner.inlineInstructions")
+struct TextCleanerInlineInstructionsTests {
+
+    @Test func includesPreviousResultAndTranscriptBlocks() {
+        let s = TextCleaner.inlineInstructions(dictionary: [])
+        #expect(s.contains("<previous_result>"))
+        #expect(s.contains("</previous_result>"))
+        #expect(s.contains("<transcript>"))
+        #expect(s.contains("</transcript>"))
+    }
+
+    @Test func keywordIsHintNotHardSplit() {
+        let s = TextCleaner.inlineInstructions(dictionary: [])
+        #expect(s.contains("keyword \"edit\" usually indicates"))
+        #expect(s.contains("But not always"))
+        #expect(s.contains("edit team"))
+        #expect(s.contains("never a hard split"))
+    }
+
+    @Test func inputMayBeContentOrEdit() {
+        let s = TextCleaner.inlineInstructions(dictionary: [])
+        #expect(s.contains("dictation content"))
+        #expect(s.contains("edit instruction about <previous_result>"))
+        #expect(s.contains("When unsure"))
+    }
+
+    @Test func dictionaryIsPreserved() {
+        let s = TextCleaner.inlineInstructions(dictionary: ["SpeakClean", "DeepSeek"])
+        #expect(s.contains("Preserve these spellings exactly:"))
+        #expect(s.contains("- SpeakClean"))
+        #expect(s.contains("- DeepSeek"))
+    }
+
+    @Test func emptyDictionaryOmitsPreserveBlock() {
+        let s = TextCleaner.inlineInstructions(dictionary: [])
+        #expect(!s.contains("Preserve these spellings"))
+    }
+
+    @Test func emptyTranscriptShortCircuitsWithoutAPIKey() async throws {
+        let result = try await TextCleaner.inlineUpdate(
+            previousResult: "previous",
+            transcript: "   ",
+            dictionary: [],
+            apiKey: nil
+        )
+        #expect(result.isEmpty)
+    }
+}
+
 @Suite("TextCleaner.resolveAPIKey")
 struct TextCleanerAPIKeyTests {
 

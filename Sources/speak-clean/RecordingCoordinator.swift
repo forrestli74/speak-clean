@@ -78,6 +78,32 @@ final class RecordingCoordinator {
     /// or `nil` when debug mode is off.
     @ObservationIgnored private var activeDebugSession: DebugRecordingSession?
 
+    /// Floating HUD showing live raw partial + preview result.
+    @ObservationIgnored private let previewHUD = PreviewHUDController()
+
+    /// Latest volatile+committed raw transcript snapshot shown in the HUD.
+    @ObservationIgnored private var latestPartial = ""
+
+    /// Whether the VAD has reported a pause in the current recording.
+    @ObservationIgnored private var isSpeechPaused = false
+
+    /// Snapshot of toggle/config for the current recording.
+    @ObservationIgnored private var inlineEditEnabled = false
+    @ObservationIgnored private var sessionDictionary: [String] = []
+    @ObservationIgnored private var sessionModel = ""
+    @ObservationIgnored private var sessionAPIKey = ""
+
+    /// Last preview result shown to the user, passed back as `<previous_result>`.
+    @ObservationIgnored private var lastShownPreview = ""
+    @ObservationIgnored private var lastPreviewTranscript: String?
+    @ObservationIgnored private var lastPreviewResult: String?
+
+    /// Preview request lifecycle. Generation guards against stale responses.
+    @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var previewDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var previewGeneration = 0
+    @ObservationIgnored private var hudStatus = ""
+
     /// `NSEvent.addGlobalMonitorForEvents` / `addLocalMonitorForEvents`
     /// handles. Stored so `deinit` can remove them.
     @ObservationIgnored private var globalMonitor: Any?
@@ -149,6 +175,9 @@ final class RecordingCoordinator {
     /// Manual-recovery action (Reset menu item). Re-runs availability
     /// checks via `AppController.reset()`.
     func reset() async {
+        cancelPreviewTasks()
+        resetTranscriberCallbacks()
+        previewHUD.hide()
         activeDebugSession = nil
         await controller.reset()
     }
@@ -285,11 +314,40 @@ final class RecordingCoordinator {
         }
         activeDebugSession = debugSession
 
+        inlineEditEnabled = AppConfig.inlineEditEnabled
+        sessionDictionary = AppConfig.loadDictionary()
+        sessionModel = AppConfig.cleanupModel
+        sessionAPIKey = AppConfig.apiKey
+        latestPartial = ""
+        isSpeechPaused = false
+        lastShownPreview = ""
+        lastPreviewTranscript = nil
+        lastPreviewResult = nil
+        cancelPreviewTasks()
+
+        let transcriber = controller.transcriber
+        transcriber.onTranscriptUpdate = { [weak self] update in
+            self?.handleTranscriptUpdate(update)
+        }
+        transcriber.onVoiceActivity = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleVoiceActivity(event)
+            }
+        }
+        transcriber.voiceActivityConfiguration = inlineEditEnabled
+            ? VoiceActivityConfiguration(pauseDuration: AppConfig.previewPauseSeconds)
+            : nil
+
+        hudStatus = "Listening…"
+        previewHUD.show(raw: "", preview: nil, status: hudStatus)
+
         Task { @MainActor in
             do {
                 try await controller.transcriber.start(audioOutputURL: debugSession?.audioURL)
             } catch {
                 print("[recording] start failed: \(error)")
+                resetTranscriberCallbacks()
+                previewHUD.hide()
                 if let debugSession {
                     Self.writeDebugMetadata(
                         to: debugSession,
@@ -322,19 +380,32 @@ final class RecordingCoordinator {
     private func stopRecording() {
         guard phase == .recording else { return }
         phase = .processing
+        cancelPreviewTasks()
+        isSpeechPaused = false
+        hudStatus = "Finalizing…"
+        updateHUD()
 
         let controller = self.controller
         let debugSession = self.activeDebugSession
         self.activeDebugSession = nil
+        let inlineEnabled = self.inlineEditEnabled
+        let dictionary = self.sessionDictionary
+        let model = self.sessionModel
+        let apiKey = self.sessionAPIKey
+        let previousPreview = self.lastShownPreview
+        let previewTranscript = self.lastPreviewTranscript
+        let previewResult = self.lastPreviewResult
 
         inFlight = Task { @MainActor [weak self] in
             defer {
                 self?.inFlight = nil
                 self?.phase = .idle
+                controller.transcriber.onTranscriptUpdate = nil
+                controller.transcriber.onVoiceActivity = nil
+                controller.transcriber.voiceActivityConfiguration = nil
+                self?.previewHUD.hide()
+                self?.isSpeechPaused = false
             }
-            let dictionary = AppConfig.loadDictionary()
-            let model = AppConfig.cleanupModel
-            let apiKey = AppConfig.apiKey
             let t0 = CFAbsoluteTimeGetCurrent()
             var raw: String?
             var transcribeMs: Int?
@@ -354,12 +425,28 @@ final class RecordingCoordinator {
                     }
                 }
 
-                let cleaned = try await TextCleaner.clean(
-                    rawTranscript,
-                    dictionary: dictionary,
-                    model: model,
-                    apiKey: apiKey
-                )
+                let cleaned: String
+                if inlineEnabled {
+                    let trimmedRaw = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let previewResult, let previewTranscript, previewTranscript == trimmedRaw {
+                        cleaned = previewResult
+                    } else {
+                        cleaned = try await TextCleaner.inlineUpdate(
+                            previousResult: previousPreview,
+                            transcript: rawTranscript,
+                            dictionary: dictionary,
+                            model: model,
+                            apiKey: apiKey
+                        )
+                    }
+                } else {
+                    cleaned = try await TextCleaner.clean(
+                        rawTranscript,
+                        dictionary: dictionary,
+                        model: model,
+                        apiKey: apiKey
+                    )
+                }
                 let t2 = CFAbsoluteTimeGetCurrent()
                 let cleanElapsedMs = Self.msInt(t2 - t1)
                 let totalElapsedMs = Self.msInt(t2 - t0)
@@ -436,6 +523,135 @@ final class RecordingCoordinator {
                 pb.setString(p, forType: .string)
             }
         }
+    }
+
+    // MARK: - Live preview
+
+    /// Handle a volatile or final STT snapshot. Raw text updates the HUD
+    /// immediately; LLM previews only run while the VAD reports a pause.
+    private func handleTranscriptUpdate(_ update: TranscriptUpdate) {
+        guard phase == .recording || phase == .processing else { return }
+        let raw = update.partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        latestPartial = raw
+        updateHUD()
+        guard phase == .recording, inlineEditEnabled, isSpeechPaused, !raw.isEmpty else { return }
+        guard raw != lastPreviewTranscript else { return }
+        schedulePreview()
+    }
+
+    /// VAD events are timing only. They never end the recording.
+    private func handleVoiceActivity(_ event: VoiceActivityEvent) {
+        guard phase == .recording, inlineEditEnabled else { return }
+        switch event {
+        case .speechStarted:
+            isSpeechPaused = false
+            cancelPreviewTasks()
+            hudStatus = "Listening…"
+            updateHUD()
+        case .paused:
+            isSpeechPaused = true
+            schedulePreview()
+        }
+    }
+
+    /// Wait a short settle window after the pause so the volatile transcript
+    /// can finish its last revision, then request a preview.
+    private func schedulePreview() {
+        previewDebounceTask?.cancel()
+        previewDebounceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 150_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self,
+                  self.phase == .recording,
+                  self.inlineEditEnabled,
+                  self.isSpeechPaused else { return }
+            self.startPreview()
+        }
+    }
+
+    private func startPreview() {
+        let snapshot = latestPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snapshot.isEmpty else { return }
+        if snapshot == lastPreviewTranscript, let lastPreviewResult {
+            if lastShownPreview != lastPreviewResult {
+                lastShownPreview = lastPreviewResult
+                updateHUD()
+            }
+            return
+        }
+
+        previewTask?.cancel()
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        let previous = lastShownPreview
+        let dictionary = sessionDictionary
+        let model = sessionModel
+        let apiKey = sessionAPIKey
+
+        hudStatus = "Updating preview…"
+        updateHUD()
+
+        previewTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await TextCleaner.inlineUpdate(
+                    previousResult: previous,
+                    transcript: snapshot,
+                    dictionary: dictionary,
+                    model: model,
+                    apiKey: apiKey
+                )
+                guard let self, !Task.isCancelled,
+                      self.previewGeneration == generation,
+                      self.phase == .recording,
+                      self.isSpeechPaused else { return }
+                guard self.latestPartial.trimmingCharacters(in: .whitespacesAndNewlines) == snapshot else {
+                    self.previewTask = nil
+                    return
+                }
+                if !result.isEmpty {
+                    self.lastShownPreview = result
+                    self.lastPreviewTranscript = snapshot
+                    self.lastPreviewResult = result
+                }
+                self.hudStatus = "Listening…"
+                self.previewTask = nil
+                self.updateHUD()
+            } catch is CancellationError {
+                // Superseded by a newer preview, resumed speech, or stop.
+            } catch {
+                guard let self, self.previewGeneration == generation else { return }
+                print("[preview] failed: \(error.localizedDescription)")
+                self.hudStatus = "Listening…"
+                self.previewTask = nil
+                self.updateHUD()
+            }
+        }
+    }
+
+    private func cancelPreviewTasks() {
+        previewDebounceTask?.cancel()
+        previewDebounceTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        previewGeneration &+= 1
+    }
+
+    private func resetTranscriberCallbacks() {
+        let transcriber = controller.transcriber
+        transcriber.onTranscriptUpdate = nil
+        transcriber.onVoiceActivity = nil
+        transcriber.voiceActivityConfiguration = nil
+    }
+
+    private func updateHUD() {
+        previewHUD.update(
+            raw: latestPartial,
+            preview: lastShownPreview.isEmpty ? nil : lastShownPreview,
+            status: hudStatus
+        )
     }
 
     /// Seconds → whole milliseconds, for log formatting and debug metadata.
