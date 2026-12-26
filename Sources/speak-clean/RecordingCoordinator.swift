@@ -402,6 +402,9 @@ final class RecordingCoordinator {
         lastPreviewResult = nil
         cancelPreviewTasks()
 
+        let cleanupKey = sessionAPIKey
+        Task { await TextCleaner.warmConnection(apiKey: cleanupKey) }
+
         let dictionary = sessionDictionary
         let dashscopeApiKey = AppConfig.dashscopeApiKey
         let dashscopeBaseURL = AppConfig.dashscopeBaseURL

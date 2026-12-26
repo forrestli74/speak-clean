@@ -474,8 +474,101 @@ public actor Qwen3LocalASRService {
 
 // MARK: - Transcriber
 
+/// Joins per-segment transcripts: a space between Latin text, none around CJK.
+func joinTranscripts(_ parts: [String]) -> String {
+    parts.reduce(into: "") { joined, part in
+        guard !part.isEmpty else { return }
+        if let last = joined.last, let first = part.first, last.isASCII, first.isASCII {
+            joined += " "
+        }
+        joined += part
+    }
+}
+
+/// Feeds tap-thread PCM through a `PauseSegmenter` and transcribes finished
+/// segments in order while recording continues.
+final class SegmentedTranscription: @unchecked Sendable {
+    private let lock = NSLock()
+    private let transcribe: @Sendable (Data) async throws -> String
+    private var segmenter = PauseSegmenter()
+    private var finished = false
+    /// One task per segment; each returns the joined text up to its segment.
+    private var chain: [Task<String, Swift.Error>]
+
+    /// `warmUp` runs before the first segment and never fails the session.
+    init(
+        warmUp: @escaping @Sendable () async -> Void = {},
+        transcribe: @escaping @Sendable (Data) async throws -> String
+    ) {
+        self.transcribe = transcribe
+        self.chain = [Task {
+            await warmUp()
+            return ""
+        }]
+    }
+
+    /// Safe to call from the audio tap thread.
+    func append(_ pcm: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        for segment in segmenter.append(pcm) {
+            enqueue(segment)
+        }
+    }
+
+    /// Text so far: finished segments plus the still-open one.
+    func partial() async throws -> String {
+        let (done, open) = snapshot()
+        let head = try await done.value
+        guard let open else { return head }
+        return joinTranscripts([head, try await transcribe(open)])
+    }
+
+    /// Close the recording and return the whole transcript.
+    func finish() async throws -> String {
+        try await close().value
+    }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        finished = true
+        chain.forEach { $0.cancel() }
+    }
+
+    private func snapshot() -> (Task<String, Swift.Error>, Data?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (chain[chain.count - 1], segmenter.pending)
+    }
+
+    private func close() -> Task<String, Swift.Error> {
+        lock.lock()
+        defer { lock.unlock() }
+        if !finished {
+            finished = true
+            if let tail = segmenter.pending {
+                enqueue(tail)
+            }
+        }
+        return chain[chain.count - 1]
+    }
+
+    private func enqueue(_ segment: Data) {
+        let previous = chain[chain.count - 1]
+        let transcribe = self.transcribe
+        chain.append(Task {
+            let head = try await previous.value
+            try Task.checkCancellation()
+            return joinTranscripts([head, try await transcribe(segment)])
+        })
+    }
+}
+
 /// Microphone recorder for the local Qwen3-ASR model. Captures 16 kHz mono
-/// WAV locally, then sends it to the warm `llama-server` on stop.
+/// PCM, cuts it at pauses, and sends each segment to the warm `llama-server`
+/// while recording continues, so `stop()` only waits for the last segment.
 @MainActor
 public final class Qwen3LocalASRTranscriber {
     private var session: Session?
@@ -489,97 +582,64 @@ public final class Qwen3LocalASRTranscriber {
     public init() {}
 
     /// Begin capturing microphone audio. When `audioOutputURL` is provided
-    /// (debug mode), writes directly there; otherwise uses a temporary WAV
-    /// that is removed after transcription.
+    /// (debug mode), the whole recording is also written there.
     public func start(audioOutputURL: URL? = nil) async throws {
         guard session == nil else {
             throw Qwen3LocalASRTranscriber.Error(reason: "Recording already in progress")
         }
 
-        let isTemporary: Bool
-        let recordingURL: URL
-        if let audioOutputURL {
-            recordingURL = audioOutputURL
-            isTemporary = false
-        } else {
-            recordingURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("speakclean-local-qwen-\(UUID().uuidString).wav")
-            isTemporary = true
-        }
-
-        let pcmAccumulator = PCMAccumulator()
+        let transcription = SegmentedTranscription(
+            // macOS pages the idle model out. Running it once on a little
+            // silence pages it back in while the user is still talking.
+            // A failure here resurfaces on the first real segment.
+            warmUp: {
+                let silence = PCM16WAV.encode(pcm: Data(count: PauseSegmenter.sampleRate))
+                _ = try? await Qwen3LocalASRService.shared.transcribe(wavData: silence)
+            },
+            transcribe: {
+                try await Qwen3LocalASRService.shared.transcribe(wavData: PCM16WAV.encode(pcm: $0))
+            }
+        )
         let capture: Microphone16kCapture
         do {
             capture = try Microphone16kCapture(
-                fileURL: recordingURL,
-                onPCM: { data in pcmAccumulator.append(data) },
+                fileURL: audioOutputURL,
+                onPCM: { transcription.append($0) },
                 voiceActivityConfiguration: voiceActivityConfiguration,
                 onVoiceActivity: onVoiceActivity
             )
             try capture.start()
         } catch {
-            if isTemporary {
-                try? FileManager.default.removeItem(at: recordingURL)
-            }
+            transcription.cancel()
             throw Qwen3LocalASRTranscriber.Error(reason: error.localizedDescription)
         }
 
-        session = Session(
-            capture: capture,
-            recordingURL: recordingURL,
-            isTemporary: isTemporary,
-            pcmAccumulator: pcmAccumulator
-        )
+        session = Session(capture: capture, transcription: transcription)
     }
 
-    /// Transcribe the audio captured so far using the warm local server.
-    /// Used by the VAD-pause preview pipeline; the final `stop()` still
-    /// transcribes the complete WAV file.
+    /// Transcript of the audio captured so far, for the VAD-pause preview.
     public func partialTranscript() async throws -> String {
         guard let s = session else { return "" }
-        let pcm = s.pcmAccumulator.snapshot()
-        guard !pcm.isEmpty else { return "" }
-        let wavData = PCM16WAV.encode(pcm: pcm)
-        return try await Qwen3LocalASRService.shared.transcribe(wavData: wavData)
+        return try await s.transcription.partial()
     }
 
-    /// Stop recording, flush the WAV file, and send it to the warm local
-    /// `llama-server`.
+    /// Stop recording and return the transcript of all segments.
     public func stop() async throws -> String {
         guard let s = session else {
             throw Qwen3LocalASRTranscriber.Error(reason: "No recording in progress")
         }
-        defer {
-            session = nil
-            if s.isTemporary {
-                try? FileManager.default.removeItem(at: s.recordingURL)
-            }
-        }
+        defer { session = nil }
 
-        let frames = s.capture.stop()
-        guard frames > 0 else { return "" }
-
-        let wavData: Data
-        do {
-            wavData = try Data(contentsOf: s.recordingURL)
-        } catch {
-            throw Qwen3LocalASRTranscriber.Error(reason: "Could not read recorded audio: \(error.localizedDescription)")
-        }
-        guard wavData.count > 44 else { return "" }
-
-        return try await Qwen3LocalASRService.shared.transcribe(wavData: wavData)
+        s.capture.stop()
+        return try await s.transcription.finish()
     }
 
     /// Abort the active recording without transcribing.
     public func cancel() {
         guard let s = session else { return }
-        defer {
-            session = nil
-            if s.isTemporary {
-                try? FileManager.default.removeItem(at: s.recordingURL)
-            }
-        }
+        defer { session = nil }
         s.capture.stop()
+        s.transcription.cancel()
     }
 
     public struct Error: LocalizedError, Sendable {
@@ -589,25 +649,6 @@ public final class Qwen3LocalASRTranscriber {
 
     private struct Session {
         let capture: Microphone16kCapture
-        let recordingURL: URL
-        let isTemporary: Bool
-        let pcmAccumulator: PCMAccumulator
-    }
-
-    private final class PCMAccumulator: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-
-        func append(_ chunk: Data) {
-            lock.lock()
-            data.append(chunk)
-            lock.unlock()
-        }
-
-        func snapshot() -> Data {
-            lock.lock()
-            defer { lock.unlock() }
-            return data
-        }
+        let transcription: SegmentedTranscription
     }
 }
