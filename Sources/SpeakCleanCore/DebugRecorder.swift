@@ -38,10 +38,6 @@ public final class AudioFileWriter: @unchecked Sendable {
         )
     }
 
-    deinit {
-        finish()
-    }
-
     /// Copy `buffer` and enqueue it for writing to disk. Safe to call from
     /// an audio tap thread; no-op once `finish()` has been called.
     public func write(_ buffer: AVAudioPCMBuffer) {
