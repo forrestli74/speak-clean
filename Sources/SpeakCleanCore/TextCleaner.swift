@@ -83,6 +83,17 @@ public enum TextCleaner {
     /// survive the cleanup pass. The raw input is wrapped in an explicit
     /// `<transcript>` tag so the model sees it as data, not a question
     /// addressed to the assistant.
+    /// Open the HTTPS connection ahead of `clean`, so the request made after
+    /// recording skips DNS and TLS setup. Best effort: `clean` reports errors.
+    public static func warmConnection(apiKey: String? = nil) async {
+        guard let key = resolveAPIKey(override: apiKey),
+              let url = URL(string: "https://api.deepseek.com/models") else { return }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 10
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
     public static func clean(
         _ raw: String,
         dictionary: [String],
